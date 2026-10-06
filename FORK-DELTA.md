@@ -3,8 +3,8 @@
 What this fork adds on top of upstream `pytorch/torchtitan`, why it cannot all live outside
 the fork, and which patches are candidates to send upstream.
 
-Measured vs upstream base `a182e530` (2026-09-29): **14 files, +462 / −51** — and 12 of
-those 14 are *modified upstream files*. The added files are this one and one test.
+Measured vs upstream base `a182e530` (2026-10-06): **15 files, +658 / −52** — and 13 of
+those 15 are *modified upstream files*. The added files are this one and one test.
 (It was 17 files / +766 on `1c7ab8089`, and 34 files / +5561 before everything RL moved to
 the engine.)
 
@@ -20,8 +20,8 @@ the engine.)
 ## The cost model
 
 A rebase conflicts only on files **both sides touched**. Added files never conflict. So the
-carrying cost of this fork is not the 462 added lines — it is the **51 deleted lines
-across 12 modified files**. Shrinking that set is the only thing that makes upstream syncs
+carrying cost of this fork is not the 658 added lines — it is the **52 deleted lines
+across 13 modified files**. Shrinking that set is the only thing that makes upstream syncs
 cheap.
 
 ### Added — never conflicts, stays here
@@ -64,6 +64,7 @@ upstream) and `experiments/__init__.py` (it only registered `decentralized_rl`).
 | `torchtitan/experiments/transformers_modeling_backend/model.py` | +29 / −7 | Recomputes RoPE `inv_freq` after `to_empty()` with transformers 5.17 (its rotary modules no longer carry `rope_init_fn`, so every HF-backend model trained without positional information). Test: `tests/test_rope_init.py`. |
 | `torchtitan/experiments/transformers_modeling_backend/state_dict_adapter.py` | +19 / −0 | Takes the tie flag from the checkpoint's `config.json`, so a tied checkpoint loads into the untied model the engine builds for every HF-backend preset (FSDP can't shard one weight across two groups). Not RL-specific. |
 | `tests/unit_tests/cpu/test_config_manager.py` | +23 / −0 | Covers the `_import_registry` change. |
+| `torchtitan/models/qwen3_5/gdn.py` | +13 / −1 | `l2norm` / `causal_conv1d` fall back to a stub that re-raises the import error when called, so Qwen3.5 imports without attn_gym's Triton backend: controld's CPU-only shardmeter describes it on the meta device and never calls them. GPU nodes bind the real kernels at import exactly as before. |
 
 ## The engine owns the decentralized primitives
 
@@ -107,8 +108,9 @@ Each merged PR permanently deletes fork surface. All are small and independently
 | Don't hard-require `rank0_synchronization_only` on the FT manager (`23a45fbb7`) | small | |
 | Don't bound a multi-GB relay transfer with a total timeout (`fa05a8f05`) | small | |
 | Give the replica/worker mains a stdout log handler (`6a0741b41`) | small | |
+| Qwen3.5 importable without attn_gym's Triton backend | ~10 lines | Lets CPU-only tooling (cost models, config validation) import the model; attn_gym itself already loads these lazily, but `gdn.py` resolves them at import. |
 
-**Target: 12 modified files → 2–3.** Then the next upstream sync is minutes, not a branch.
+**Target: 13 modified files → 2–3.** Then the next upstream sync is minutes, not a branch.
 
 ## Rebased onto upstream `a182e530` (2026-09-30)
 

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 import spmd_types as spmd
 import torch
 import torch.nn.functional as F
-from attn_gym.linear import causal_conv1d, chunk_gdn, l2norm, recurrent_gdn
+from attn_gym.linear import chunk_gdn, recurrent_gdn
 from torch import nn
 
 from torchtitan.distributed.parallelism_context import MeshAxisName
@@ -25,6 +25,18 @@ from torchtitan.distributed.utils import is_in_batch_invariant_mode
 from torchtitan.models.common import Conv1d, Linear
 from torchtitan.models.common.attention import VarlenMetadata
 from torchtitan.protocols.module import Module
+
+# PanocularAI fork (FORK-DELTA.md): these two load attn_gym's Triton backend on import.
+# A CPU-only process that only describes the model (shardmeter, on the meta device) has
+# none and never calls them, so bind a stub that raises the original error if CALLED.
+try:
+    from attn_gym.linear import causal_conv1d, l2norm
+except ImportError as _kernel_import_error:
+
+    def _missing_kernel(*_args, _error=_kernel_import_error, **_kwargs):
+        raise _error
+
+    causal_conv1d = l2norm = _missing_kernel
 
 
 @spmd.local_map(
