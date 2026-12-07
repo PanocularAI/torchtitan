@@ -22,6 +22,8 @@ Two complementary pieces live here:
 
 from __future__ import annotations
 
+import json
+import os
 import re
 from typing import Any, TYPE_CHECKING
 
@@ -58,7 +60,24 @@ class HFTransformerStateDictAdapter(StateDictAdapter):
         hf_assets_path: str | None,
     ):
         super().__init__(model_config, hf_assets_path)
+        # PanocularAI fork (FORK-DELTA.md): the tie state comes from the
+        # CHECKPOINT's config.json, not model_config. panofabric-engine builds
+        # every HF-backend model untied (init_states() re-ties after
+        # parallelize, and FSDP can't shard one weight into two groups), so a
+        # model trains untied even when its checkpoint ties embeddings, and a
+        # tied checkpoint has no lm_head.weight to load. Fall back to the model
+        # config's flag when no checkpoint config is available.
         self._tie_word_embeddings = getattr(model_config, "tie_word_embeddings", False)
+        if hf_assets_path:
+            try:
+                with open(os.path.join(hf_assets_path, "config.json")) as f:
+                    self._tie_word_embeddings = bool(
+                        json.load(f).get(
+                            "tie_word_embeddings", self._tie_word_embeddings
+                        )
+                    )
+            except FileNotFoundError:
+                pass
 
     def to_hf(
         self, state_dict: dict[str, Any], *, to_quantized_layout: bool = False
