@@ -1156,7 +1156,6 @@ class Controller(Configurable):
 
         # Depth (S + 1) * P targets the mean policy age; the window caps the max age.
         max_active_rollout_groups = async_loop.max_active_rollout_groups
-        window_size = async_loop.window_size
         logger.info(
             f"max_active_rollout_groups={max_active_rollout_groups}, "
             f"target_offpolicy_steps={async_loop.target_offpolicy_steps}, "
@@ -1164,39 +1163,12 @@ class Controller(Configurable):
             f"max_offpolicy_steps={async_loop.max_offpolicy_steps}"
         )
 
-        self._group_buffer = async_loop.group_buffer.build(
-            max_active_rollout_groups=max_active_rollout_groups,
-            window_size=window_size,
-        )
+        self._start_rollout_producers()
 
         # training_batch_queue
         training_batch_queue: asyncio.Queue[
             TrainingBatch | Exception | None
         ] = asyncio.Queue(maxsize=1)
-
-        # rollout_loop
-        generate_fn = self._make_generate_fn()
-        release_session_fn = self._make_release_session_fn()
-
-        # One rollout loop per group that can be in flight at once (`max_active_rollout_groups`).
-        # A loop is an asyncio task: it rolls out one group at a time, on the worker the rollouter picks.
-        # TODO: support warm start
-        rollout_tasks = [
-            asyncio.create_task(
-                self._rollout_loop(
-                    group_buffer=self._group_buffer,
-                    generate_fn=generate_fn,
-                    release_session_fn=release_session_fn,
-                ),
-                name=f"rollout_loop_{loop_index}",
-            )
-            for loop_index in range(max_active_rollout_groups)
-        ]
-
-        # data_input_loop
-        data_input_task = asyncio.create_task(
-            self._data_input_loop(self._group_buffer), name="data_input"
-        )
 
         # training_batch_builder_loop
         training_batch_builder_task = asyncio.create_task(
@@ -1223,8 +1195,7 @@ class Controller(Configurable):
         # run everything until trainer finishes its number of steps
         # or some other loop breaks
         background_tasks = [
-            data_input_task,
-            *rollout_tasks,
+            *self._producer_tasks,
             training_batch_builder_task,
             generator_task,
         ]
@@ -1275,6 +1246,50 @@ class Controller(Configurable):
             self._event_loop_lag.close()
 
         await self._maybe_validate_after_training(step=num_training_steps)
+
+    def _start_rollout_producers(self) -> None:
+        """Build the group buffer and start the producer tasks (rollout loops +
+        data input). Factored out of run() so coordinators that drive the consume
+        side themselves (panofabric-engine's windowed decentralized RL loop) reuse
+        the exact producer pipeline. Sets ``self._group_buffer`` and
+        ``self._producer_tasks``.
+        """
+        async_loop = self.config.async_loop
+        max_active_rollout_groups = async_loop.max_active_rollout_groups
+        self._group_buffer = async_loop.group_buffer.build(
+            max_active_rollout_groups=max_active_rollout_groups,
+            window_size=async_loop.window_size,
+        )
+        generate_fn = self._make_generate_fn()
+        release_session_fn = self._make_release_session_fn()
+        # One rollout loop per group that can be in flight at once (`max_active_rollout_groups`).
+        # A loop is an asyncio task: it rolls out one group at a time, on the worker the rollouter picks.
+        # TODO: support warm start
+        self._producer_tasks: list[asyncio.Task] = [
+            asyncio.create_task(
+                self._rollout_loop(
+                    group_buffer=self._group_buffer,
+                    generate_fn=generate_fn,
+                    release_session_fn=release_session_fn,
+                ),
+                name=f"rollout_loop_{loop_index}",
+            )
+            for loop_index in range(max_active_rollout_groups)
+        ]
+        self._producer_tasks.append(
+            asyncio.create_task(
+                self._data_input_loop(self._group_buffer), name="data_input"
+            )
+        )
+
+    async def _stop_rollout_producers(self) -> None:
+        """Tear down what _start_rollout_producers started: close the buffer
+        (wakes loops blocked on it), cancel the tasks, and await them. run()
+        has its own equivalent finally block; this is for external drivers."""
+        await self._group_buffer.close()
+        for task in self._producer_tasks:
+            task.cancel()
+        await asyncio.gather(*self._producer_tasks, return_exceptions=True)
 
     async def _generator_loop(self) -> None:
         """Wait until every generator's engine loop exits; raise as soon as one crashes."""
