@@ -13,6 +13,8 @@ from importlib import import_module
 from types import ModuleType
 from typing import Any, NoReturn, TYPE_CHECKING, TypeGuard
 
+import torch
+
 if TYPE_CHECKING:
     from attn_gym.linear import (
         chunk_gdn,
@@ -285,7 +287,14 @@ def require_attn_gym(kernel: object, *kernels: object) -> None:
     A module calls this from ``__init__`` with every attn_gym export it
     uses, so a missing backend fails at build, naming the backend that
     module needs, rather than at the first forward.
+
+    PanocularAI fork (FORK-DELTA.md): a build on the meta device is skipped. It
+    only describes the model (shapes, parameter counts, FLOPs), as CPU-only
+    tooling such as a cost model does, and never runs a kernel. A
+    placeholder still raises if it is called.
     """
+    if torch.get_default_device().type == "meta":
+        return
     for export in (kernel, *kernels):
         if is_missing_kernel(export):
             _raise_for(export._error)
