@@ -21,8 +21,10 @@ from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any, cast
 
+import torch
 import torch.distributed as dist
 import torch.nn as nn
+from torch.distributed.tensor import distribute_tensor, DTensor
 
 from torchtitan.components.checkpointer import (
     AsyncMode,
@@ -47,6 +49,40 @@ from torchtitan.tools.garbage_collector import GarbageCollector
 
 
 logger = logging.getLogger(__name__)
+
+
+def _unshard(state: Any) -> Any:
+    """``state`` with every DTensor gathered into a full tensor.
+
+    A collective: every rank of the replica calls it, in the same key order.
+    """
+    if isinstance(state, DTensor):
+        return state.full_tensor()
+    if isinstance(state, dict):
+        return {k: _unshard(v) for k, v in state.items()}
+    return state
+
+
+def _reshard_like(state: Any, live: Any) -> Any:
+    """``state`` with each full tensor sliced to the layout of its DTensor in ``live``.
+
+    Every rank holds the whole ``state`` (rank 0 broadcasts it), so each takes
+    its own shard locally and no rank communicates.
+    """
+    if isinstance(live, DTensor) and isinstance(state, torch.Tensor):
+        if isinstance(state, DTensor):
+            return state
+        return distribute_tensor(
+            state.to(live.device),
+            live.device_mesh,
+            live.placements,
+            src_data_rank=None,
+        )
+    if isinstance(state, dict) and isinstance(live, dict):
+        return {
+            k: _reshard_like(v, live[k]) if k in live else v for k, v in state.items()
+        }
+    return state
 
 
 class TorchFTCheckpointManager(CheckpointManager):
@@ -118,6 +154,11 @@ class TorchFTCheckpointManager(CheckpointManager):
 
         if self.ft_manager:
             optimizers.init_cache_state_dict()
+            # PanocularAI fork (FORK-DELTA.md): with rank0_synchronization_only,
+            # replicas of different sharding degrees heal each other, so the
+            # state they exchange in memory is unsharded. getattr: not every
+            # ft_manager carries the field (upstream's test double does not).
+            full_state_dict = getattr(ft_manager, "rank0_synchronization_only", False)
 
             def state_dict():
                 assert isinstance(optimizers, TorchFTOptimizersContainer)
@@ -126,11 +167,13 @@ class TorchFTCheckpointManager(CheckpointManager):
                 for k, v in self.states.items():
                     if k in {MODEL, OPTIMIZER, LR_SCHEDULER, TRAIN_STATE, EMA}:
                         ret[k] = v.state_dict()
-                return ret
+                return _unshard(ret) if full_state_dict else ret
 
             def load_state_dict(state_dict):
                 assert state_dict is not None
                 for k, v in state_dict.items():
+                    if full_state_dict:
+                        v = _reshard_like(v, self.states[k].state_dict())
                     self.states[k].load_state_dict(v)
 
             # pyrefly: ignore [missing-attribute]
