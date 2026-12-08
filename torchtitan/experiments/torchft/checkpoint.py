@@ -14,22 +14,17 @@ Adds TorchFT fault tolerance support on top of the base CheckpointManager:
 
 from __future__ import annotations
 
-import functools
 import logging
+
 import time
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any, cast
 
+import torch
 import torch.distributed as dist
 import torch.nn as nn
-from torch.distributed.checkpoint.state_dict import (
-    get_model_state_dict,
-    get_optimizer_state_dict,
-    set_model_state_dict,
-    set_optimizer_state_dict,
-    StateDictOptions,
-)
+from torch.distributed.tensor import distribute_tensor, DTensor
 
 from torchtitan.components.checkpointer import (
     AsyncMode,
@@ -40,22 +35,54 @@ from torchtitan.components.checkpointer import (
     MODEL,
     OPTIMIZER,
     TRAIN_STATE,
-    ModelWrapper,
 )
-from torchtitan.components.data.loader import BaseDataLoader
-from torchtitan.components.optimizer import (  # noqa: N811
+from torchtitan.components.optim import (  # noqa: N811
     EMA as EMAContainer,
     LRSchedulersContainer,
     OptimizersContainer,
 )
 from torchtitan.experiments.torchft.manager import TorchFTManager
 from torchtitan.experiments.torchft.optimizer import TorchFTOptimizersContainer
-from torchtitan.protocols.state_dict_adapter import BaseStateDictAdapter
+from torchtitan.models.base.state_dict_adapter import BaseStateDictAdapter
 from torchtitan.tools import filesystem
-from torchtitan.tools.utils import GarbageCollection
+from torchtitan.tools.garbage_collector import GarbageCollector
 
 
 logger = logging.getLogger(__name__)
+
+
+def _unshard(state: Any) -> Any:
+    """``state`` with every DTensor gathered into a full tensor.
+
+    A collective: every rank of the replica calls it, in the same key order.
+    """
+    if isinstance(state, DTensor):
+        return state.full_tensor()
+    if isinstance(state, dict):
+        return {k: _unshard(v) for k, v in state.items()}
+    return state
+
+
+def _reshard_like(state: Any, live: Any) -> Any:
+    """``state`` with each full tensor sliced to the layout of its DTensor in ``live``.
+
+    Every rank holds the whole ``state`` (rank 0 broadcasts it), so each takes
+    its own shard locally and no rank communicates.
+    """
+    if isinstance(live, DTensor) and isinstance(state, torch.Tensor):
+        if isinstance(state, DTensor):
+            return state
+        return distribute_tensor(
+            state.to(live.device),
+            live.device_mesh,
+            live.placements,
+            src_data_rank=None,
+        )
+    if isinstance(state, dict) and isinstance(live, dict):
+        return {
+            k: _reshard_like(v, live[k]) if k in live else v for k, v in state.items()
+        }
+    return state
 
 
 class TorchFTCheckpointManager(CheckpointManager):
@@ -90,12 +117,11 @@ class TorchFTCheckpointManager(CheckpointManager):
         self,
         config: Config,
         *,
-        dataloader: BaseDataLoader | None,
         model_parts: list[nn.Module],
         optimizers: OptimizersContainer,
         lr_schedulers: LRSchedulersContainer,
         ema: EMAContainer | None,
-        states: dict[str, Any],
+        extra_states: dict[str, Any],
         sd_adapter: BaseStateDictAdapter | None,
         base_folder: str = "",
         ft_manager: TorchFTManager | None = None,
@@ -103,22 +129,14 @@ class TorchFTCheckpointManager(CheckpointManager):
         # Initialize the base checkpoint manager (without FT)
         super().__init__(
             config,
-            dataloader=dataloader,
             model_parts=model_parts,
             optimizers=optimizers,
             lr_schedulers=lr_schedulers,
             ema=ema,
-            states=states,
+            extra_states=extra_states,
             sd_adapter=sd_adapter,
             base_folder=base_folder,
         )
-
-        # getattr, not attribute access: this is OUR field (heterogeneous-island
-        # rank-0 sync) and not every FTManager carries it -- upstream's test
-        # double doesn't, and an AttributeError here takes down checkpoint
-        # construction entirely. False is the field's own default (whole-model
-        # sync), so absent == legacy behaviour.
-        full_state_dict = getattr(ft_manager, "rank0_synchronization_only", False)
 
         self.ft_manager = (
             ft_manager.manager if ft_manager and ft_manager.enabled else None
@@ -135,70 +153,12 @@ class TorchFTCheckpointManager(CheckpointManager):
             )
 
         if self.ft_manager:
-            if full_state_dict:
-                
-                model: ModelWrapper = self.states[MODEL]
-                assert isinstance(model, ModelWrapper)
-                def model_get_state_dict(self: ModelWrapper) -> dict[str, Any]:
-                    options = StateDictOptions(full_state_dict=True)
-                    state_dict = {
-                        k: v
-                        for sd in
-                        (get_model_state_dict(m, options=options) for m in self.model)
-                        for k, v in sd.items()
-                    }
-                    return state_dict
-
-                def model_load_state_dict(self: ModelWrapper, state_dict: dict[str, Any]) -> None:
-                    options = StateDictOptions(full_state_dict=True, strict=False)
-                    func = functools.partial(
-                        set_model_state_dict,
-                        model_state_dict=state_dict,
-                        options=options,
-                    )
-                    list(map(func, self.model))
-                    self.cache_state_dict = self._get_state_dict()
-
-                ModelWrapper._get_state_dict = model_get_state_dict
-                ModelWrapper.load_state_dict = model_load_state_dict
-
-                # overwrite cached state dict with full_state_dict == True
-                model.cache_state_dict = model._get_state_dict()
-
-                assert isinstance(optimizers, TorchFTOptimizersContainer)
-                def optimizer_init_cache_state_dict(self: TorchFTOptimizersContainer) -> None:
-                    options = StateDictOptions(
-                        full_state_dict=True,
-                        flatten_optimizer_state_dict=False
-                    )
-                    func = functools.partial(
-                        get_optimizer_state_dict,
-                        options=options,
-                    )
-                    self.cache_state_dict = {
-                        k: v
-                        for sd in map(func, self.model_parts, self.optimizers)
-                        for k, v in sd.items()
-                    }
-
-                def optimizer_load_state_dict(self: TorchFTOptimizersContainer, state_dict: dict[str, Any]) -> None:
-                    self.cache_state_dict = {}
-                    options = StateDictOptions(
-                        full_state_dict=True,
-                        flatten_optimizer_state_dict=False
-                    )
-                    func = functools.partial(
-                        set_optimizer_state_dict,
-                        optim_state_dict=state_dict,
-                        options=options,
-                    )
-                    list(map(func, self.model_parts, self.optimizers))
-                    self.init_cache_state_dict()
-
-                TorchFTOptimizersContainer.init_cache_state_dict = optimizer_init_cache_state_dict
-                TorchFTOptimizersContainer.load_state_dict = optimizer_load_state_dict
-            
             optimizers.init_cache_state_dict()
+            # PanocularAI fork (FORK-DELTA.md): with rank0_synchronization_only,
+            # replicas of different sharding degrees heal each other, so the
+            # state they exchange in memory is unsharded. getattr: not every
+            # ft_manager carries the field (upstream's test double does not).
+            full_state_dict = getattr(ft_manager, "rank0_synchronization_only", False)
 
             def state_dict():
                 assert isinstance(optimizers, TorchFTOptimizersContainer)
@@ -207,11 +167,13 @@ class TorchFTCheckpointManager(CheckpointManager):
                 for k, v in self.states.items():
                     if k in {MODEL, OPTIMIZER, LR_SCHEDULER, TRAIN_STATE, EMA}:
                         ret[k] = v.state_dict()
-                return ret
+                return _unshard(ret) if full_state_dict else ret
 
             def load_state_dict(state_dict):
                 assert state_dict is not None
                 for k, v in state_dict.items():
+                    if full_state_dict:
+                        v = _reshard_like(v, self.states[k].state_dict())
                     self.states[k].load_state_dict(v)
 
             # pyrefly: ignore [missing-attribute]
@@ -221,8 +183,13 @@ class TorchFTCheckpointManager(CheckpointManager):
 
         # FT may need staging even without async_with_pinned_mem
         if self.enable_ft_dataloader_checkpoints:
+            if DATALOADER not in extra_states:
+                raise ValueError(
+                    "fault-tolerant dataloader checkpointing requires "
+                    f"extra_states[{DATALOADER!r}]"
+                )
             self.enable_staging = True
-            self.ft_states = {DATALOADER: dataloader}
+            self.ft_states = {DATALOADER: extra_states[DATALOADER]}
 
             # FT needs gloo pg for async dataloader checkpoints
             if self.pg is None:
@@ -234,19 +201,14 @@ class TorchFTCheckpointManager(CheckpointManager):
         if self.enable_ft_dataloader_checkpoints:
             self._ft_save(curr_step)
 
-        if not self.enable_ft_dataloader_checkpoints or (
-            self.ft_manager
-            # pyrefly: ignore [missing-attribute]
-            and self.ft_manager.participating_rank() == 0
-        ):
+        if self._is_checkpoint_owner():
             return super()._save(curr_step, last_step)
-        if self.enable_ft_dataloader_checkpoints:
-            assert self.ft_manager is not None
-            logger.info(
-                "Replica %d doesn't save checkpoint.",
-                # pyrefly: ignore [missing-attribute]
-                self.ft_manager.participating_rank(),
-            )
+        assert self.ft_manager is not None
+        logger.info(
+            "Replica %s doesn't save the full checkpoint.",
+            # pyrefly: ignore [missing-attribute]
+            self.ft_manager.participating_rank(),
+        )
         # The per-replica dataloader checkpoint above is a side channel, not the
         # checkpoint this return value describes, so a replica that skipped the
         # full save reports False.
@@ -260,22 +222,23 @@ class TorchFTCheckpointManager(CheckpointManager):
         from_hf: bool,
         from_quantized: bool,
     ) -> None:
+        # The dataloader comes from the per-replica checkpoint instead, and only
+        # when this load includes it (not excluded, not a model-only load).
+        load_ft_dataloader = bool(self.enable_ft_dataloader_checkpoints) and (
+            DATALOADER in states
+        )
+        if load_ft_dataloader:
+            states = {k: v for k, v in states.items() if k != DATALOADER}
         super()._load_checkpoint(
             states,
             checkpoint_id,
             from_hf=from_hf,
             from_quantized=from_quantized,
         )
-        if self.enable_ft_dataloader_checkpoints and not from_hf:
+        if load_ft_dataloader and not from_hf:
             load_step = self._parse_step(checkpoint_id.rsplit("/", 1)[-1])
             if load_step is not None:
                 self._ft_load(load_step)
-
-    def _states_to_load(self, model_only: bool) -> dict[str, Any]:
-        states = super()._states_to_load(model_only)
-        if self.enable_ft_dataloader_checkpoints:
-            states.pop(DATALOADER, None)
-        return states
 
     def _wait_for_saving(self) -> None:
         # _ft_save() always uses AsyncMode.ASYNC (regardless of self.async_mode),
@@ -290,13 +253,15 @@ class TorchFTCheckpointManager(CheckpointManager):
         if self.async_mode != AsyncMode.ASYNC_WITH_PINNED_MEM:
             self.save_future = None
 
+    def _is_checkpoint_owner(self) -> bool:
+        if self.ft_manager is None:
+            return True
+        # A missing participating rank does not grant checkpoint ownership.
+        # pyrefly: ignore [missing-attribute]
+        return self.ft_manager.participating_rank() == 0
+
     def _should_purge(self) -> bool:
-        if not super()._should_purge():
-            return False
-        if self.enable_ft_dataloader_checkpoints:
-            # pyrefly: ignore [missing-attribute]
-            return bool(self.ft_manager and self.ft_manager.participating_rank() == 0)
-        return True
+        return super()._should_purge() and self._is_checkpoint_owner()
 
     def _ft_folder(self) -> str:
         return filesystem.join(self.folder, f"ft-replicat-{self.ft_replica_id}")
@@ -328,7 +293,7 @@ class TorchFTCheckpointManager(CheckpointManager):
             from_hf=False,
             from_quantized=False,
         )
-        GarbageCollection.collect("GC collection for checkpoint loading.")
+        GarbageCollector.collect("GC collection for checkpoint loading.")
         logger.info(
             f"Finished loading the torchft checkpoint in "
             f"{time.monotonic() - begin:.2f} seconds."

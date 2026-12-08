@@ -25,29 +25,28 @@ pass-specific arguments.
 
 ## Pass Tiers
 
-Graph passes are structured into two tiers:
+Graph passes are structured into three tiers:
 
 1. **Default passes** (`passes.py`, `remove_noop_passes.py`, etc.) — always
    applied. These are numerics-preserving: cleanup, memory policy, bucketing,
    async TP, FlexInnerAttention regional Inductor (required for bitwise match with
    eager).
 
-2. **Performance passes** (`performance_passes.py`) — opt-in via
-   `--compile.numerics_changing_optim`. These improve performance but may change numerics
+2. **Performance passes** (`performance_passes.py`) -- opt-in via
+   `config.compile.numerics_changing_optim = True`. These improve performance but may change numerics
    compared to the uncompiled path (e.g. RMSNorm Inductor fusion).
+
+3. **Registered passes** -- opt-in by name via `config.compile.extra_passes`.
+   Registered with `@register_graph_pass` (`registry.py`) from any module,
+   including outside torchtitan. They run on the joint graph after the other
+   GraphTrainer passes and before Inductor compilation. Use them for model-
+   or shape-specialized rewrites such as replacing a subgraph with a
+   handwritten kernel.
 
 When adding a new pass, put it in `performance_passes.py` if it changes
 numerics; otherwise put it in `passes.py` or a dedicated file like
-`remove_noop_passes.py`.
-
-## EP Overlap Trace Contract
-
-EP overlap graph chunking is intentionally coupled to tracing through the
-`ep_overlap` trace-input preparer. The preparer marks token-grid dimensions
-before `minimal_fx_tracer` fakeifies inputs; the chunk pass later uses those
-symbols as its source of truth. When changing EP-overlap input preparation,
-dynamic-shape handling, or graph chunking semantics, update the README contract
-and the trace/chunking tests together.
+`remove_noop_passes.py`. Model- or kernel-specific rewrites that only some
+recipes want are registered passes.
 
 ## Memory Policy Framework
 
@@ -78,7 +77,7 @@ two-step process:
      ops in front of their backward consumers and erases originals whose
      consumers were all backward.
 
-The `--compile.memory_policy` config selects the tagging strategy.
+The `config.compile.memory_policy` field selects the tagging strategy.
 New policies (e.g. budget-aware mixed SAC + offload) should be added
 as new branches in `tag_with_memory_policy_pass`.
 
@@ -113,19 +112,17 @@ For CooR precompile workflows that need `--virtual-local-rank`, use
 `torchtitan/experiments/graph_trainer/run_train_precompile.sh` instead.
 
 ```bash
-# Llama3 with FSDP + TP
+# Llama3 using the topology defined by the recipe
 NGPU=8 MODULE=graph_trainer.llama3 CONFIG=graph_trainer_llama3_debugmodel \
-    ./run_train.sh \
-    --parallelism.data_parallel_shard_degree=4 \
-    --parallelism.tensor_parallel_degree=2
+    ./run_train.sh
 
-# DeepSeek-v3 with FSDP + TP + EP (requires H100)
+# DeepSeek-v3 using the topology defined by the recipe (requires H100)
 NGPU=8 MODULE=graph_trainer.deepseek_v3 CONFIG=graph_trainer_deepseek_v3_debugmodel \
-    ./run_train.sh \
-    --parallelism.data_parallel_shard_degree=4 \
-    --parallelism.tensor_parallel_degree=2 \
-    --parallelism.expert_parallel_degree=4
+    ./run_train.sh
 ```
+
+For a different topology, add a derived Python recipe and update its
+`parallelism` fields instead of passing configuration flags on the command line.
 
 ### Tests
 
@@ -144,14 +141,12 @@ python torchtitan/experiments/graph_trainer/tests/integration_tests.py <output_d
 
 ### Debugging Graph Passes
 
-Add `--compile.debug_graph_passes` to enable per-pass instrumentation:
-timing, before/after tlparse graph dumps, and op-count diff summaries.
-Use with `TORCH_TRACE` and `tlparse` to inspect graphs in the browser.
+Every graph pass is always instrumented: per-pass timing and op-count diff
+summaries are logged, and before/after graphs are dumped to tlparse. Run with
+`TORCH_TRACE` and use `tlparse` to inspect the graphs in the browser.
 
 ```bash
-NGPU=8 MODULE=graph_trainer.llama3 CONFIG=graph_trainer_llama3_8b_c4_test ./run_train.sh \
-    --compile.debug_graph_passes \
-    --training.steps 10
+TORCH_TRACE=/tmp/trace NGPU=8 MODULE=graph_trainer.llama3 CONFIG=graph_trainer_llama3_8b ./run_train.sh
 ```
 
 ### Dumping Graph Modules for Debugging
@@ -226,30 +221,19 @@ breaks:
 
 ### Benchmark
 
-Use `./run_train.sh` with a small number of steps. Disable tensorboard,
-profiling, and flight recorder for cleaner timing. Use
-`CONFIG=graph_trainer_llama3_8b_c4_test` for local Llama3 8B runs to avoid
-downloading the full C4 dataset from HuggingFace:
+Use `./run_train.sh` with a benchmark recipe that sets a small number of steps
+and disables tensorboard, profiling, and the flight recorder. The checked-in
+Llama3 autoresearch recipe already sets FSDP=4, TP=2, 20 steps, and these
+logging controls:
 
 ```bash
 # Llama3 8B GraphRuntime (8xH100, FSDP+TP, 20 steps)
-NGPU=8 MODULE=graph_trainer.llama3 CONFIG=graph_trainer_llama3_8b_c4_test ./run_train.sh \
-    --parallelism.data_parallel_shard_degree=4 \
-    --parallelism.tensor_parallel_degree=2 \
-    --metrics.no-enable_tensorboard \
-    --profiler.no-enable_profiling \
-    --comm.trace_buf_size=0 \
-    --training.steps 20
+NGPU=8 MODULE=graph_trainer.llama3 CONFIG=graph_trainer_llama3_8b_autoresearch \
+    ./run_train.sh
 
-# DeepSeek-v3 16B GraphRuntime (8xH100, FSDP+TP+EP, 20 steps)
-NGPU=8 MODULE=graph_trainer.deepseek_v3 CONFIG=graph_trainer_deepseek_v3_16b ./run_train.sh \
-    --parallelism.data_parallel_shard_degree=4 \
-    --parallelism.tensor_parallel_degree=2 \
-    --parallelism.expert_parallel_degree=2 \
-    --metrics.no-enable_tensorboard \
-    --profiler.no-enable_profiling \
-    --comm.trace_buf_size=0 \
-    --training.steps 20
+# A DeepSeek-v3 benchmark should use a derived recipe with the corresponding
+# parallelism and logging fields set in Python.
+NGPU=8 MODULE=my_graph_configs CONFIG=deepseek_v3_16b_benchmark ./run_train.sh
 ```
 
 Look at the **last logged step** for steady-state metrics (the first few
@@ -261,35 +245,30 @@ step: 20  loss: 11.83506  grad_norm:  9.6669  memory: 48.87GiB(51.44%)  tps: 4,3
 
 ### Profiling
 
-Add `--profiler.enable_profiling` to any `./run_train.sh` command.
-Set `--profiler.profile_freq` to control which step is captured
-(default: 10). Traces are saved to `{dump_folder}/profile_traces/`.
+Set `config.profiler.trace = KinetoTraceProfiler.Config()` in the recipe.
+Set `KinetoTraceProfiler.Config(freq=...)` to control which step is captured
+(default: 10). Each rank writes
+`{dump_folder}/profiling/traces/iteration_{step}/rank{N}_trace.json.gz`.
 
 ```bash
-NGPU=8 MODULE=graph_trainer.llama3 CONFIG=graph_trainer_llama3_8b_c4_test ./run_train.sh \
-    --parallelism.data_parallel_shard_degree=4 \
-    --parallelism.tensor_parallel_degree=2 \
-    --profiler.enable_profiling \
-    --profiler.profile_freq 10
+NGPU=8 MODULE=my_graph_configs CONFIG=llama3_8b_profile ./run_train.sh
 ```
 
 ### Memory Snapshot
 
-Add `--profiler.enable_memory_snapshot` to capture a memory snapshot.
-The snapshot fires at every `profile_freq`-th step and is saved to
-`{dump_folder}/memory_snapshot/` (default: `./outputs/memory_snapshot/`).
-Each rank produces its own file:
-`iteration_{step}/rank{N}_memory_snapshot.pickle`.
+Set `config.profiler.memory_snapshot = MemorySnapshotProfiler.Config()` in the
+recipe to capture a memory snapshot.
+The snapshot fires at every `freq`-th step (default: 10) and is saved to
+`{dump_folder}/profiling/memory_snapshot/` (default:
+`./outputs/profiling/memory_snapshot/`). Each rank produces its own file:
+`step_{step:012d}/{N:06d}_step_{step}.pickle`. An OOM dumps to
+`step_{step:012d}_exit/` instead.
 
 Open the `.pickle` files with the
 [PyTorch Memory Viz](https://pytorch.org/memory_viz) tool.
 
 ```bash
-NGPU=8 MODULE=graph_trainer.llama3 CONFIG=graph_trainer_llama3_8b_c4_test ./run_train.sh \
-    --parallelism.data_parallel_shard_degree=4 \
-    --parallelism.tensor_parallel_degree=2 \
-    --profiler.enable_memory_snapshot \
-    --profiler.profile_freq 10
+NGPU=8 MODULE=my_graph_configs CONFIG=llama3_8b_memory_snapshot ./run_train.sh
 ```
 
 ### Bitwise Deterministic Guardrail
@@ -310,7 +289,7 @@ For investigating numerics divergence, use the `numerics_debugging` skill at
 
 ### Async Tensor Parallel (micro-pipeline TP)
 
-Enable with `--parallelism.enable_async_tensor_parallel`. This fuses
+Enable with `config.compile.enable_async_tensor_parallel = True`. This fuses
 all-gather + matmul and matmul + reduce-scatter into pipelined ops using
 symmetric memory (NVLink).
 
@@ -323,18 +302,17 @@ symmetric memory (NVLink).
 
 **Example:**
 ```bash
-NGPU=4 MODULE=graph_trainer.llama3 CONFIG=graph_trainer_llama3_8b_c4_test ./run_train.sh \
-    --parallelism.tensor_parallel_degree=4 \
-    --parallelism.enable_async_tensor_parallel
+NGPU=4 MODULE=my_graph_configs CONFIG=llama3_8b_async_tp4 ./run_train.sh
 ```
 
 ### CUDA Graph Kernel Annotations
 
 The `insert_kernel_annotations_pass` labels CUDA graph kernels with their
-originating `nn.Module` path in profiler traces. It runs automatically in the
-`aot_fx_trace` path (bundled with the cudagraph pass). The profiler passes the
-captured annotations to ``export_chrome_trace``, which bakes them into the trace
-as it writes, so they are merged automatically and no post-processing is needed.
+originating `nn.Module` path in profiler traces. Use
+`construct_cuda_graph_passes` to construct the correctly ordered opt-in pass
+list. The profiler passes the captured annotations to ``export_chrome_trace``,
+which bakes them into the trace as it writes, so they are merged automatically
+and no post-processing is needed.
 
 Requirements: `cuda-python` package and CUDA toolkit/driver >= 13.1
 (or `cuda-compat >= 13.1` on `LD_LIBRARY_PATH`). The pass is a no-op when

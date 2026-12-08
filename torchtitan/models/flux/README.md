@@ -6,7 +6,7 @@ This directory contains the implementation of the [FLUX](https://github.com/blac
 ## Prerequisites
 Install the required dependencies:
 ```bash
-pip install -r requirements-flux.txt
+pip install -r .ci/docker/requirements-flux.txt
 ```
 
 ## Usage
@@ -19,19 +19,28 @@ This step will download the autoencoder model from HuggingFace and save it to th
 
 Run the following command to train the debug model on a single GPU:
 ```bash
-MODULE=flux CONFIG=flux_debugmodel ./run_train.sh
+MODULE=torchtitan_recipes.tests.models.flux CONFIG=flux_debugmodel ./run_train.sh
 ```
 
 If you want to train with other configs, run the following command:
 ```bash
-MODULE=flux CONFIG=flux_schnell ./run_train.sh
+MODULE=torchtitan_recipes.models.flux CONFIG=flux_schnell ./run_train.sh
+```
+
+To generate images from a trained checkpoint, launch the inference entrypoint
+with the same launcher. Prompts are read from `config.inference.prompts_path`
+(default: [`inference/prompts.txt`](inference/prompts.txt)):
+```bash
+ENTRYPOINT=torchtitan.models.flux.inference.infer \
+MODULE=torchtitan_recipes.tests.models.flux CONFIG=flux_debugmodel_inference \
+./run_train.sh
 ```
 
 
 ## Supported Features
 - Parallelism: The model supports FSDP, HSDP, CP for training on multiple GPUs.
 - Activation checkpointing: The model uses activation checkpointing to reduce memory usage during training.
-- `torch.compile`: Per-block compilation for the Flux transformer (DoubleStreamBlock, SingleStreamBlock). See [torch.compile](#torchcompile) below.
+- `torch.compile`: Independent loss-function compilation. See [torch.compile](#torchcompile) below.
 - MXFP8 quantization: Dynamic MXFP8 quantization for linear layers on SM100+ (Blackwell) hardware. See [MXFP8 Quantization](#mxfp8-quantization) below.
 - Distributed checkpointing and loading.
     - Notes on the current checkpointing implementation: To keep the model weights are sharded the same way as checkpointing, we need to shard the model weights before saving the checkpoint. This is done by checking each module at the end of evaluation, and sharding the weights of the module if it is a FSDPModule.
@@ -39,22 +48,17 @@ MODULE=flux CONFIG=flux_schnell ./run_train.sh
 
 ## torch.compile
 
-The Flux model supports `torch.compile` for accelerating training. Compilation is applied per-block to the repeated DoubleStreamBlock and SingleStreamBlock layers in the main transformer.
+The loss function can be compiled independently with:
 
-Enable compilation in the config registry with `compile=CompileConfig()`.
-By default, both the model and the loss function are compiled. Set
-`CompileConfig(components=["model"])` or `CompileConfig(components=["loss"])`
-to compile only one component.
+```python
+config.model.local_compile.regions = ["loss"]
+```
 
-**Notes:**
-- The Flux model blocks are compiled with `fullgraph=True` for maximum optimization.
-- The default backend is `inductor`. Set `CompileConfig(backend=<backend>)` to
-  change it.
-
+The model itself is not compiled by the standard Trainer.
 
 ## MXFP8 Quantization
 
-The Flux model supports MXFP8 (Microscaling FP8) quantization for accelerating training on SM100+ hardware (B200, B100). This uses the existing `MXFP8LinearConverter` from torchtitan, which dynamically quantizes linear layers to MXFP8 precision.
+The Flux model supports MXFP8 (Microscaling FP8) quantization for accelerating training on SM100+ hardware (B200, B100). This uses the existing `MXFP8LinearTransform` from torchtitan, which dynamically quantizes linear layers to MXFP8 precision.
 
 **Requirements:**
 - SM100+ GPU (e.g., NVIDIA B200, B100)
@@ -62,30 +66,33 @@ The Flux model supports MXFP8 (Microscaling FP8) quantization for accelerating t
 
 ### Using Config Presets
 
-Pre-configured presets with MXFP8 and `torch.compile` enabled:
+Pre-configured MXFP8 presets:
 
 ```bash
 # Flux schnell with MXFP8
-MODULE=flux CONFIG=flux_schnell_mxfp8 ./run_train.sh
+MODULE=torchtitan_recipes.models.flux CONFIG=flux_schnell_mxfp8 ./run_train.sh
 
 # Flux dev with MXFP8
-MODULE=flux CONFIG=flux_dev_mxfp8 ./run_train.sh
+MODULE=torchtitan_recipes.models.flux CONFIG=flux_dev_mxfp8 ./run_train.sh
 ```
 
 ### Custom Configuration
 
-To create a custom MXFP8 config, define a new function in `config_registry.py`:
+To create a custom MXFP8 config, define a new function in a recipe module.
+`apply_transforms` returns a copy of the config with the quantized model config:
 
 ```python
-from torchtitan.config.transform import MXFP8LinearConverter
+from torchtitan.config.transform import apply_transforms, MXFP8LinearTransform
+from torchtitan.models.flux.trainer import FluxTrainer
+from torchtitan_recipes.models.flux import flux_dev, flux_schnell
 
 
 def my_custom_mxfp8() -> FluxTrainer.Config:
     config = flux_schnell()  # or flux_dev()
-    config.compile = CompileConfig()
-    config.model_converters = ModelConvertersContainer.Config(
-        converters=[
-            MXFP8LinearConverter.Config(
+    return apply_transforms(
+        config,
+        [
+            MXFP8LinearTransform(
                 fqns=[
                     "double_blocks",
                     "single_blocks",
@@ -98,7 +105,6 @@ def my_custom_mxfp8() -> FluxTrainer.Config:
             ),
         ],
     )
-    return config
 ```
 
 The `fqns` parameter specifies which fully qualified module names to quantize. The listed names cover all the linear-layer-containing submodules in the Flux transformer. Dimensions must be aligned to 32 bytes for MXFP8; Flux's default hidden sizes satisfy this requirement.

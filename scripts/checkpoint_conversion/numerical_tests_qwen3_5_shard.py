@@ -25,11 +25,14 @@ from typing import cast
 import torch
 import torch.distributed as dist
 
-from torchtitan.config import CompileConfig, TrainingConfig
+# Registers the "loss" local compile region that the Qwen3.5 config lists.
+import torchtitan.components.loss  # noqa: F401
+
+from torchtitan.config import PrecisionConfig
 from torchtitan.config.parallelism import ParallelismConfig
 from torchtitan.distributed import ParallelismContext
-from torchtitan.distributed.activation_checkpoint import SelectiveAC
-from torchtitan.models.qwen3_5 import Qwen35Model, qwen3_5_configs
+from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
+from torchtitan.models.qwen3_5 import build_model_config, Qwen35Model
 from torchtitan.tools import utils
 
 CONFIGS = [
@@ -53,12 +56,17 @@ def run_worker(args):
     torch.manual_seed(seed)
     torch.cuda.manual_seed(seed)
 
-    build_config, max_context_length = qwen3_5_configs["debugmodel_moe"]
-    config = build_config(
+    seq_len = 128
+    parallelism = ParallelismConfig(
+        tensor_parallel_degree=args.tp,
+        data_parallel_shard_degree=dp_shard,
+        expert_parallel_degree=args.ep,
+    )
+    config = build_model_config(
+        "debugmodel_moe_mm",
         attn_backend="flex",
-        moe_comm_backend="standard",
-        enable_sp=True,
-        seq_len=max_context_length,
+        seq_len=seq_len,
+        parallelism=parallelism,
     )
 
     parallelism_context = ParallelismContext(
@@ -73,46 +81,23 @@ def run_worker(args):
     )
     parallelism_context.build_mesh()
 
-    parallelism = ParallelismConfig(
-        tensor_parallel_degree=args.tp,
-        data_parallel_shard_degree=dp_shard,
-        expert_parallel_degree=args.ep,
-    )
-    training = TrainingConfig(
-        num_tokens_per_microbatch_per_dp_rank=1 * 128,
-        max_context_length=128,
-        steps=1,
-        mixed_precision_param="bfloat16",
-        mixed_precision_reduce="float32",
-    )
+    precision = PrecisionConfig(param_dtype="bfloat16", reduce_dtype="float32")
 
-    config.update_from_config(
-        config=type(
-            "C",
-            (),
-            {
-                "training": training,
-                "parallelism": parallelism,
-                "debug": type("D", (), {"moe_force_load_balance": False})(),
-            },
-        )(),
-    )
-
-    model = config.build()
+    with parallelism_context.activate_spmd():
+        model = config.build()
     model.to_empty(device="cuda")
     model.init_weights(buffer_device=torch.device("cuda"))
 
     model = model.parallelize(
         parallelism_context=parallelism_context,
-        training=training,
+        precision=precision,
         parallelism=parallelism,
-        compile_config=CompileConfig(),
-        ac_config=SelectiveAC.Config(),
+        local_compile=config.local_compile,
+        activation_remat=DefaultActivationRematConfig(),
         dump_folder="/tmp",
     )
 
     torch.manual_seed(seed)
-    seq_len = 128
     tokens = torch.randint(0, 248320, (1, seq_len), device="cuda")
     dist.broadcast(tokens, src=0)
 
@@ -120,13 +105,15 @@ def run_worker(args):
     # BlockMask, which the model normally builds in its preprocess_inputs; build
     # it here directly since we call the model outside the trainer.
     positions = torch.arange(seq_len, device="cuda").unsqueeze(0)
-    attention_masks = cast(Qwen35Model, model).get_attention_masks(positions=positions)
+    attention_metadata = cast(Qwen35Model, model)._get_attention_metadata(
+        positions=positions
+    )
 
     with torch.no_grad():
         output = model(
             tokens,
             positions=positions,
-            attention_masks=attention_masks,
+            attention_metadata=attention_metadata,
             special_tokens={"image_id": 248056, "video_id": 248057},
         )
 

@@ -6,23 +6,34 @@
 
 """Training metrics collection and export."""
 
-import json
 import logging
 import os
+import sys
 import time
+from abc import ABC, abstractmethod
 from collections import namedtuple
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, ClassVar
 
 import torch
-from torch.utils.tensorboard import SummaryWriter
+from tensorboard.compat.proto.summary_pb2 import (  # generated protobuf class
+    Summary,  # pyrefly: ignore [missing-module-attribute]
+)
+from torch.distributed.pipelining.schedules import (
+    get_schedule_class,
+    ScheduleDualPipeV,
+    ScheduleZBVZeroBubble,
+)
+from torch.utils.tensorboard import FileWriter
 
-from torchtitan.components.optimizer import OptimizersContainer
+from torchtitan.components.optim import OptimizersContainer
 from torchtitan.config import Configurable
 from torchtitan.distributed import ParallelismContext
+from torchtitan.observability import structured_logger as sl
+from torchtitan.observability.logging import Color, NoColor
 from torchtitan.tools import utils
-from torchtitan.tools.utils import Color, device_module, device_type, NoColor
+from torchtitan.tools.utils import device_module, device_type
 
 # named tuple for passing device memory stats for logging
 logger = logging.getLogger(__name__)
@@ -107,32 +118,87 @@ def build_device_memory_monitor():
     return device_memory_monitor
 
 
+def _record_time() -> torch.Event | float:
+    """Return a timestamp taken after the device work queued so far.
+
+    Without an accelerator there are no events, and the work runs before this
+    call returns.
+    """
+    if not torch.accelerator.is_available():
+        return time.perf_counter()
+    event = torch.Event(enable_timing=True)
+    event.record()
+    return event
+
+
+def _elapsed_seconds(start: torch.Event | float, end: torch.Event | float) -> float:
+    """Wait for ``end`` and return the seconds since ``start``."""
+    if isinstance(start, float):
+        assert isinstance(end, float)
+        return end - start
+    assert isinstance(end, torch.Event)
+    end.synchronize()
+    return start.elapsed_time(end) / 1000
+
+
+@dataclass
+class _PendingLog:
+    """A logged step whose device values are still being copied to the host."""
+
+    step: int
+    relative_step: int | None
+    num_steps: int
+    num_tokens: int
+    data_loading_times: list[float]
+    device_mem_stats: DeviceMemStats
+    window_start: torch.Event | float
+    window_end: torch.Event | float
+    # Python values and host copies of tensors, read at flush.
+    values: dict[str, Any]
+    trace_scalars: dict[str, Any]
+
+
+def _read(value: Any) -> Any:
+    return value.item() if isinstance(value, torch.Tensor) else value
+
+
+def _copy_to_host(value: Any) -> Any:
+    if isinstance(value, torch.Tensor):
+        # non_blocking pins the host tensor.
+        return value.detach().to("cpu", non_blocking=True)
+    return value
+
+
 def compute_training_performance_metrics(
     *,
     num_tokens: int,
     elapsed_time: float,
     non_data_parallel_size: int,
-    num_flops_per_token: int,
-    gpu_peak_flops: float,
+    num_flops: float,
+    gpu_peak_flops: float | None,
     has_quantization: bool,
 ) -> dict[str, float]:
     """Compute per-device throughput, TFLOPS, and optional MFU."""
     tokens_per_second = num_tokens / (elapsed_time * non_data_parallel_size)
-    tflops = num_flops_per_token * tokens_per_second / 1e12
+    device_flops_per_second = num_flops / (elapsed_time * non_data_parallel_size)
+    tflops = device_flops_per_second / 1e12
     metrics = {
         "tokens_per_second": tokens_per_second,
         "tflops": tflops,
     }
-    if not has_quantization:
-        metrics["mfu_percent"] = (
-            100 * num_flops_per_token * tokens_per_second / gpu_peak_flops
-        )
+    if not has_quantization and gpu_peak_flops is not None:
+        metrics["mfu_percent"] = 100 * device_flops_per_second / gpu_peak_flops
     return metrics
 
 
-class BaseLogger:
-    """Logger that does nothing, used when logging is disabled."""
+class BaseLogger(Configurable, ABC):
+    """Exports metrics through a configurable backend."""
 
+    @dataclass(kw_only=True, slots=True)
+    class Config(Configurable.Config):
+        metrics_rank_only: ClassVar[bool] = False
+
+    @abstractmethod
     def log(self, metrics: dict[str, Any], step: int) -> None:
         pass
 
@@ -143,25 +209,67 @@ class BaseLogger:
 class TensorBoardLogger(BaseLogger):
     """Logger implementation for TensorBoard."""
 
-    def __init__(self, log_dir: str, tag: str | None = None):
+    @dataclass(kw_only=True, slots=True)
+    class Config(BaseLogger.Config):
+        pass
+
+    def __init__(
+        self,
+        config: Config,
+        *,
+        log_dir: str,
+        config_dict: dict[str, Any] | None = None,
+        tag: str | None = None,
+    ):
         self.tag = tag
-        self.writer = SummaryWriter(log_dir, max_queue=1000)
+        self.writer = FileWriter(log_dir, max_queue=1000)
+        # Without TensorFlow, TensorBoard opens and closes the events file per event: slow on
+        # FUSE/NFS. Keep one unbuffered file open; safe because EventFileWriter.__init__ has
+        # already flushed its file_version event. TODO: drop this private-field swap (tensorboard
+        # is unpinned) when its file layer keeps files open: https://github.com/tensorflow/tensorboard/issues/5286
+        event_writer = self.writer.event_writer
+        record_writer = event_writer._async_writer._writer
+        # If TensorBoard renames RecordWriter._writer, the assignment would silently do nothing.
+        if not hasattr(record_writer, "_writer"):
+            raise RuntimeError(
+                f"TensorBoard's {type(record_writer)} has no _writer field"
+            )
+        record_writer._writer = open(event_writer._file_name, "ab", buffering=0)
         logger.info(f"TensorBoard logging enabled. Logs will be saved at {log_dir}")
 
     def log(self, metrics: dict[str, Any], step: int) -> None:
-        for k, v in metrics.items():
-            tag = k if self.tag is None else f"{self.tag}/{k}"
-            self.writer.add_scalar(tag, v, step)
+        # One event per step, so each slot of the writer queue (max_queue) holds a whole step.
+        summary = Summary(
+            value=[
+                Summary.Value(
+                    tag=k if self.tag is None else f"{self.tag}/{k}",
+                    simple_value=float(v),
+                )
+                for k, v in metrics.items()
+            ]
+        )
+        self.writer.add_summary(summary, step)
 
     def close(self) -> None:
         self.writer.close()
 
 
 class WandBLogger(BaseLogger):
-    """Logger implementation for Weights & Biases."""
+    """Logger implementation for Weights & Biases: each `log` call is one row, with `trainer/step`.
+
+    Example:
+        log({"loss": 2.1}, step=10)                       -> row _step=0, trainer/step=10
+        log({"validation_metrics/loss": 2.3}, step=10)    -> row _step=1, trainer/step=10
+    """
+
+    @dataclass(kw_only=True, slots=True)
+    class Config(BaseLogger.Config):
+        pass
 
     def __init__(
         self,
+        config: Config,
+        *,
         log_dir: str,
         config_dict: dict[str, Any] | None = None,
         tag: str | None = None,
@@ -175,13 +283,18 @@ class WandBLogger(BaseLogger):
         # Create logging directory
         os.makedirs(log_dir, exist_ok=True)
 
+        # WANDB_RUN_TAGS is comma-separated; wandb expects a sequence of tags.
+        tags = None
+        if tags_env := os.getenv("WANDB_RUN_TAGS"):
+            tags = [t.strip() for t in tags_env.split(",") if t.strip()] or None
+
         self.wandb.init(
             entity=os.getenv("WANDB_TEAM", None),
             project=os.getenv("WANDB_PROJECT", "torchtitan"),
             name=os.getenv("WANDB_RUN_NAME", None),
             id=os.getenv("WANDB_RUN_ID", None),
             notes=os.getenv("WANDB_RUN_NOTES", None),
-            tags=os.getenv("WANDB_RUN_TAGS", None),
+            tags=tags,
             group=os.getenv("WANDB_RUN_GROUP", None),
             job_type=os.getenv("WANDB_RUN_JOB_TYPE", None),
             resume_from=os.getenv("WANDB_RESUME_FROM", None),
@@ -189,6 +302,9 @@ class WandBLogger(BaseLogger):
             dir=log_dir,
             config=config_dict,
         )
+        # Generated charts plot `trainer/step` on the x-axis.
+        self.wandb.define_metric("trainer/step")
+        self.wandb.define_metric("*", step_metric="trainer/step")
         logger.info("WandB logging enabled")
 
     def log(self, metrics: dict[str, Any], step: int) -> None:
@@ -196,54 +312,80 @@ class WandBLogger(BaseLogger):
             (k if self.tag is None else f"{self.tag}/{k}"): v
             for k, v in metrics.items()
         }
-        self.wandb.log(wandb_metrics, step=step, commit=True)
+        # Note: we use `trainer/step` key instead of `step` arg so multiple
+        # log calls can be made to the same step (e.g. trainer and validation)
+        self.wandb.log({**wandb_metrics, "trainer/step": step})
 
     def close(self) -> None:
         if self.wandb.run is not None:
             self.wandb.finish()
 
 
-class StdoutJsonLogger(BaseLogger):
-    """Last-resort sink: one JSON line per log step on stdout.
+class MLFlowLogger(BaseLogger):
+    """Logger implementation for MLflow."""
 
-    Console logging prints a fixed handful of fields (loss/tps/mfu), so on a run
-    with neither wandb nor TensorBoard every OTHER metric -- the whole RL set:
-    rewards, rollout counts, the timing breakdown -- is computed and dropped.
-    Emitting the dict verbatim makes any captured-stdout pipeline a complete
-    metrics sink, with no credentials, no egress and no per-node files to fetch.
+    @dataclass(kw_only=True, slots=True)
+    class Config(BaseLogger.Config):
+        # MLflow uses a shared tracking server, so only the metrics rank logs.
+        metrics_rank_only: ClassVar[bool] = True
 
-    ponytail: prefix-tagged JSON lines, parsed with grep+json.loads. A real sink
-    (wandb/TB) is still the answer for long or many-actor runs."""
+        def __post_init__(self) -> None:
+            # Validate on every rank before selecting the rank that starts a run.
+            try:
+                import mlflow  # noqa: F401
+            except ModuleNotFoundError as error:
+                if error.name != "mlflow":
+                    raise
+                raise ModuleNotFoundError(
+                    "MLflow logging requires the optional mlflow package. "
+                    "Install it with pip install mlflow-skinny.",
+                    name="mlflow",
+                ) from error
 
-    PREFIX = "PFMETRICS "
+    def __init__(
+        self,
+        config: Config,
+        *,
+        log_dir: str,
+        config_dict: dict[str, Any] | None = None,
+        tag: str | None = None,
+    ):
+        import mlflow
+
+        self.mlflow = mlflow
+        self.tag = tag
+        run = mlflow.active_run()
+        self.owns_run = run is None
+        if run is None:
+            run = mlflow.start_run()
+        if config_dict is not None:
+            mlflow.log_dict(config_dict, "torchtitan_config.json")
+        logger.info("MLflow logging enabled for run %s", run.info.run_id)
 
     def log(self, metrics: dict[str, Any], step: int) -> None:
-        logger.info(
-            "%s%s", self.PREFIX,
-            json.dumps({"step": step, **metrics}, default=str, sort_keys=True),
-        )
-
-
-class LoggerContainer(BaseLogger):
-    """Container to call all loggers enabled in the job config."""
-
-    def __init__(self) -> None:
-        self._loggers: list[BaseLogger] = []
-
-    def add_logger(self, logger_instance: BaseLogger) -> None:
-        self._loggers.append(logger_instance)
-
-    def log(self, metrics: dict[str, Any], step: int) -> None:
-        for logger_instance in self._loggers:
-            logger_instance.log(metrics, step)
-
-    @property
-    def number_of_loggers(self) -> int:
-        return len(self._loggers)
+        # MLflow does not accept parentheses or percent signs in metric names.
+        mlflow_metrics = {
+            (key if self.tag is None else f"{self.tag}/{key}")
+            .replace("(", "_")
+            .replace(")", "")
+            .replace("%", "percent"): value
+            for key, value in metrics.items()
+        }
+        if len(mlflow_metrics) != len(metrics):
+            raise ValueError("MLflow metric names collide after normalization")
+        self.mlflow.log_metrics(mlflow_metrics, step=step)
 
     def close(self) -> None:
-        for logger_instance in self._loggers:
-            logger_instance.close()
+        if self.owns_run:
+            status = "FAILED" if sys.exc_info()[0] is not None else "FINISHED"
+            self.mlflow.end_run(status=status)
+            self.owns_run = False
+
+
+def _is_v_schedule(pp_schedule: str) -> bool:
+    # V schedules put the last stage, which computes the loss, on pp rank 0.
+    # Keep in sync with _get_pp_rank_to_stage_indices_mapping in pipeline_parallel.py.
+    return get_schedule_class(pp_schedule) in (ScheduleZBVZeroBubble, ScheduleDualPipeV)
 
 
 def ensure_pp_loss_visible(
@@ -258,7 +400,14 @@ def ensure_pp_loss_visible(
     """
 
     # V Block Schedules return loss on rank 0
-    if pp_schedule == "ZBVZeroBubble":
+    if _is_v_schedule(pp_schedule):
+        return
+
+    # This hint is about run_train.sh, which exports LOG_RANK and passes it to
+    # torchrun as --local-ranks-filter. Launchers that leave LOG_RANK unset, such
+    # as scripts/multinode_trainer.slurm, do not filter console output.
+    env_log_rank = os.environ.get("LOG_RANK", "")
+    if not env_log_rank:
         return
 
     # Calculate the rank where loss is visible (first rank of the last pipeline stage)
@@ -266,12 +415,7 @@ def ensure_pp_loss_visible(
     pp_size = parallelism_context.pp
     loss_visible_rank = (world_size // pp_size) * (pp_size - 1)
 
-    # Check if the loss-visible rank is included in LOG_RANK environment variable
-    env_logged_ranks = os.environ.get("LOG_RANK", "").split(",")
-    if env_logged_ranks == [""]:
-        env_logged_ranks = []
-
-    if str(loss_visible_rank) not in env_logged_ranks:
+    if str(loss_visible_rank) not in env_log_rank.split(","):
         logger.warning(
             f"{color.red}Pipeline Parallel loss is not visible. "
             f"Please add {color.yellow}rank {loss_visible_rank}{color.red} "
@@ -290,7 +434,7 @@ def _get_metrics_rank(
     Returns:
        int: The rank responsible for logging metrics:
             - Rank 0 for non-pipeline-parallel configs
-            - Rank 0 for pipeline-parallel 'ZBVZeroBubble' schedule
+            - Rank 0 for pipeline-parallel V schedules (ZBVZeroBubble, DualPipeV)
             - The first rank of the last pipeline stage for other pipeline-parallel schedules
     """
     # Early return for non-pipeline-parallel configurations
@@ -298,7 +442,7 @@ def _get_metrics_rank(
         return 0
 
     # V Block Schedules return loss on rank 0
-    if pp_schedule == "ZBVZeroBubble":
+    if _is_v_schedule(pp_schedule):
         return 0
 
     # Calculate first rank of the last pipeline stage
@@ -311,7 +455,7 @@ class MetricsProcessor(Configurable):
     """Metrics processor to processes the metrics and log metrics.
 
     The current MetricsProcessor log some metrics to STDOUT and some metrics to
-    TensorBoard or WandB.
+    TensorBoard, WandB, or MLflow.
 
     Args:
         config (Config): Metrics configuration.
@@ -322,8 +466,8 @@ class MetricsProcessor(Configurable):
         pp_schedule (str): Pipeline parallel schedule name.
         ft_enable (bool): Whether fault tolerance is enabled.
         ft_replica_id (int): Fault tolerance replica ID.
-        config_dict (dict | None): Full job config dict for WandB logging.
-        tag (str | None): Tag to use for TensorBoard or WandB. Defaults to None.
+        config_dict (dict | None): Full job config dict for logging.
+        tag (str | None): Prefix for metric names. Defaults to None.
     """
 
     @dataclass(kw_only=True, slots=True)
@@ -331,8 +475,8 @@ class MetricsProcessor(Configurable):
         log_freq: int = 10
         """How often to log metrics to TensorBoard, in iterations"""
 
-        enable_tensorboard: bool = False
-        """Whether to log metrics to TensorBoard"""
+        loggers: list[BaseLogger.Config] = field(default_factory=list)
+        """Metric exporters, built in list order. An empty list disables export."""
 
         disable_color_printing: bool = False
         """Whether to disable color printing in logs"""
@@ -348,26 +492,21 @@ class MetricsProcessor(Configurable):
         only stage that computes loss metrics.
         """
 
-        enable_wandb: bool = False
-        """Whether to log metrics to Weights & Biases"""
-
         def __post_init__(self) -> None:
             if self.log_freq <= 0:
                 raise ValueError("metrics.log_freq must be greater than 0.")
 
     config: Config
-    logger: BaseLogger
+    loggers: list[BaseLogger]
     parallelism_context: ParallelismContext
     device_memory_monitor: DeviceMemoryMonitor
-    color: utils.NoColor | utils.Color
+    color: NoColor | Color
 
-    gpu_peak_flops: float
+    gpu_peak_flops: float | None
     ntokens_since_last_log: int
     data_loading_times: list[float]
-    time_last_log: float
     step_last_log: int | None
 
-    num_flops_per_token: int
     has_quantization: bool
     optimizers: OptimizersContainer | None
     model_parts: list[torch.nn.Module] | None
@@ -386,35 +525,52 @@ class MetricsProcessor(Configurable):
         tag: str | None = None,
         has_quantization: bool = False,
     ):
-        self.logger = self._build_metric_logger(
-            config=config,
-            parallelism_context=parallelism_context,
-            dump_folder=dump_folder,
-            pp_schedule=pp_schedule,
-            ft_enable=ft_enable,
-            ft_replica_id=ft_replica_id,
-            config_dict=config_dict,
-            tag=tag,
-        )
+        self.loggers = []
+        if config.loggers:
+            rank = torch.distributed.get_rank()
+            metrics_rank = _get_metrics_rank(
+                parallelism_context=parallelism_context, pp_schedule=pp_schedule
+            )
+            log_dir = os.path.join(
+                dump_folder,
+                config.save_tb_folder,
+                datetime.now().strftime("%Y%m%d-%H%M"),
+            )
+            if ft_enable:
+                log_dir = os.path.join(log_dir, f"replica_{ft_replica_id}")
+            if config.save_for_all_ranks:
+                log_dir = os.path.join(log_dir, f"rank_{rank}")
+            for logger_config in config.loggers:
+                if rank != metrics_rank and (
+                    not config.save_for_all_ranks or logger_config.metrics_rank_only
+                ):
+                    continue
+                self.loggers.append(
+                    logger_config.build(
+                        log_dir=log_dir, config_dict=config_dict, tag=tag
+                    )
+                )
         self.parallelism_context = parallelism_context
         self.config = config
         self.device_memory_monitor = device_memory_monitor
         # used for colorful printing
-        self.color = utils.NoColor() if config.disable_color_printing else utils.Color()
+        self.color = NoColor() if config.disable_color_printing else Color()
 
         self.gpu_peak_flops = utils.get_peak_flops(
             self.device_memory_monitor.device_name
         )
+        # Tokens, data-loading times and the timer cover the window since the
+        # last reset(), not only since the last log.
         self.ntokens_since_last_log = 0
         self.data_loading_times = []
-        self.time_last_log = time.perf_counter()
+        self._window_start = _record_time()
         self.step_last_log = None
+        self._pending: _PendingLog | None = None
         self.device_memory_monitor.reset_peak_stats()
 
         self.has_quantization = has_quantization
 
         # These variables have to be set later as they depend on other components or model.
-        self.num_flops_per_token = -1
         self.optimizers = None
         self.model_parts = None
 
@@ -423,124 +579,81 @@ class MetricsProcessor(Configurable):
             self.step_last_log = step - 1
         return step == 1 or step % self.config.log_freq == 0
 
-    def _build_metric_logger(
-        self,
-        *,
-        config: Config,
-        parallelism_context: ParallelismContext,
-        dump_folder: str,
-        pp_schedule: str,
-        ft_enable: bool = False,
-        ft_replica_id: int = 0,
-        config_dict: dict[str, Any] | None = None,
-        tag: str | None = None,
-    ) -> BaseLogger:
-        """
-        Build an appropriate metric logger based on configuration.
-        """
-        # Log initial config state
-        logger.debug(
-            f"Building logger with config: wandb={config.enable_wandb}, "
-            f"tensorboard={config.enable_tensorboard}"
-        )
-
-        # Check if any logging backend is enabled
-        # StdoutJsonLogger always backs these up, so metrics are never simply lost.
-        has_logging_enabled = True
-
-        # Determine if this rank should log
-        should_log = has_logging_enabled
-        if (not config.save_for_all_ranks) and should_log:
-            metrics_rank = _get_metrics_rank(
-                parallelism_context=parallelism_context, pp_schedule=pp_schedule
-            )
-            should_log = torch.distributed.get_rank() == metrics_rank
-
-        logger.debug(
-            f"Logging decision: has_logging_enabled={has_logging_enabled}, should_log={should_log}"
-        )
-
-        if not should_log:
-            logger.debug("Returning BaseLogger due to should_log=False")
-            return BaseLogger()
-
-        # Setup logging directory
-        base_log_dir = os.path.join(
-            dump_folder,
-            config.save_tb_folder,
-            datetime.now().strftime("%Y%m%d-%H%M"),
-        )
-
-        if ft_enable:
-            base_log_dir = os.path.join(
-                base_log_dir,
-                f"replica_{ft_replica_id}",
-            )
-
-        if config.save_for_all_ranks:
-            base_log_dir = os.path.join(
-                base_log_dir, f"rank_{torch.distributed.get_rank()}"
-            )
-
-        # Create logger container
-        logger_container = LoggerContainer()
-
-        # Create loggers in priority order
-        if config.enable_wandb:
-            logger.debug("Attempting to create WandB logger")
-            try:
-                wandb_logger = WandBLogger(
-                    base_log_dir, config_dict=config_dict, tag=tag
-                )
-                logger_container.add_logger(wandb_logger)
-            except Exception as e:
-                if "No module named 'wandb'" in str(e):
-                    logger.error(
-                        "Failed to create WandB logger: No module named 'wandb'. Please install it using 'pip install wandb'."
-                    )
-                else:
-                    logger.error(f"Failed to create WandB logger: {e}")
-
-        if config.enable_tensorboard:
-            logger.debug("Creating TensorBoard logger")
-            tensorboard_logger = TensorBoardLogger(base_log_dir, tag)
-            logger_container.add_logger(tensorboard_logger)
-
-        if logger_container.number_of_loggers == 0:
-            logger.debug("No metrics backend configured; falling back to stdout JSON")
-            logger_container.add_logger(StdoutJsonLogger())
-        return logger_container
-
-    def log(
+    def log_async(
         self,
         step: int,
-        global_avg_loss: float,
-        global_max_loss: float,
-        grad_norm: float,
+        global_avg_loss: torch.Tensor,
+        global_max_loss: torch.Tensor,
+        grad_norm: torch.Tensor,
         extra_metrics: dict[str, Any] | None = None,
-    ):
-        """
-        Log training metrics including loss, throughput, and memory statistics.
+        *,
+        num_flops: float | torch.Tensor,
+        trace_scalars: dict[str, torch.Tensor] | None = None,
+    ) -> None:
+        """Queue training metrics of ``step``; the next ``flush()`` emits them.
+
+        Tensor values are copied to the host without waiting for the device, so
+        the host can queue the next step while the device finishes this one.
+        The throughput window ends when the device reaches this call.
 
         Args:
-            step: Current training step
-            global_avg_loss: Global average loss across all valid tokens on all ranks
-                Defined as global_loss_sum / global_valid_tokens
-            global_max_loss: Maximum local loss across all ranks
-                Defined as max(local_loss_sum / local_valid_tokens)
-            grad_norm: Gradient norm after clipping
-            extra_metrics: Optional additional metrics to log
-
+            step: Current training step.
+            global_avg_loss: global_loss_sum / global_valid_tokens.
+            global_max_loss: max over DP ranks of local_loss_sum / local_valid_tokens.
+            grad_norm: Gradient norm after clipping.
+            extra_metrics: Additional metrics to log.
+            num_flops: Mean model-wide logical FLOPs per DP replica in this interval.
+            trace_scalars: Emitted as structured trace records of ``step``.
         """
-        assert self.num_flops_per_token > 0, "num_flops_per_token must be set"
+        self.flush()
+        values = {
+            "loss_metrics/global_avg_loss": global_avg_loss,
+            "loss_metrics/global_max_loss": global_max_loss,
+            "grad_norm": grad_norm,
+            "num_flops": num_flops,
+            **(extra_metrics or {}),
+        }
+        assert self.step_last_log is not None
+        self._pending = _PendingLog(
+            step=step,
+            relative_step=sl.get_relative_step(),
+            num_steps=step - self.step_last_log,
+            num_tokens=self.ntokens_since_last_log,
+            data_loading_times=list(self.data_loading_times),
+            device_mem_stats=self.device_memory_monitor.get_peak_stats(),
+            values={k: _copy_to_host(v) for k, v in values.items()},
+            trace_scalars={
+                k: _copy_to_host(v) for k, v in (trace_scalars or {}).items()
+            },
+            window_start=self._window_start,
+            # Recorded after the copies on the same stream.
+            window_end=_record_time(),
+        )
+        self.step_last_log = step
 
-        time_delta = time.perf_counter() - self.time_last_log
+    def flush(self) -> None:
+        """Emit the metrics queued by ``log_async``, if any."""
+        pending, self._pending = self._pending, None
+        if pending is None:
+            return
+        # Waits for window_end, which is after the copies to the host.
+        time_delta = _elapsed_seconds(pending.window_start, pending.window_end)
+        values = {k: _read(v) for k, v in pending.values.items()}
+        sl.log_trace_scalar(
+            {k: _read(v) for k, v in pending.trace_scalars.items()},
+            step=pending.step,
+            relative_step=pending.relative_step,
+        )
+        global_avg_loss = values.pop("loss_metrics/global_avg_loss")
+        global_max_loss = values.pop("loss_metrics/global_max_loss")
+        grad_norm = values.pop("grad_norm")
+        num_flops = values.pop("num_flops")
 
         performance = compute_training_performance_metrics(
-            num_tokens=self.ntokens_since_last_log,
+            num_tokens=pending.num_tokens,
             elapsed_time=time_delta,
             non_data_parallel_size=self.parallelism_context.non_data_parallel_size,
-            num_flops_per_token=self.num_flops_per_token,
+            num_flops=num_flops,
             gpu_peak_flops=self.gpu_peak_flops,
             has_quantization=self.has_quantization,
         )
@@ -548,12 +661,12 @@ class MetricsProcessor(Configurable):
         tflops = performance["tflops"]
         mfu = performance.get("mfu_percent")
 
-        assert self.step_last_log is not None
-        time_end_to_end = time_delta / (step - self.step_last_log)
-        time_data_loading = sum(self.data_loading_times) / len(self.data_loading_times)
-        time_data_loading_pct = 100 * sum(self.data_loading_times) / time_delta
+        data_loading_times = pending.data_loading_times
+        time_end_to_end = time_delta / pending.num_steps
+        time_data_loading = sum(data_loading_times) / len(data_loading_times)
+        time_data_loading_pct = 100 * sum(data_loading_times) / time_delta
 
-        device_mem_stats = self.device_memory_monitor.get_peak_stats()
+        device_mem_stats = pending.device_mem_stats
 
         metrics = {
             "loss_metrics/global_avg_loss": global_avg_loss,
@@ -574,15 +687,15 @@ class MetricsProcessor(Configurable):
         if mfu is not None:
             metrics["mfu(%)"] = mfu
 
-        if extra_metrics:
-            metrics.update(extra_metrics)
+        metrics.update(values)
 
-        self.logger.log(metrics, step)
+        for metric_logger in self.loggers:
+            metric_logger.log(metrics, pending.step)
 
         color = self.color
         mfu_str = f"{mfu:.2f}%" if mfu is not None else "N/A"
         logger.info(
-            f"{color.red}step: {step:2}  "
+            f"{color.red}step: {pending.step:2}  "
             f"{color.green}loss: {global_avg_loss:8.5f}  "
             f"{color.orange}grad_norm: {grad_norm:7.4f}  "
             f"{color.turquoise}memory: {device_mem_stats.max_reserved_gib:5.2f}GiB"
@@ -592,16 +705,22 @@ class MetricsProcessor(Configurable):
             f"{color.magenta}mfu: {mfu_str}{color.reset}"
         )
 
+    def reset(self) -> None:
+        """Start a new window for throughput, data-loading time and peak memory.
+
+        The trainer calls this right before training resumes after a log or a
+        validation, and validators call it before validating, so neither window
+        includes the other or a checkpoint saved at that step.
+        """
         self.ntokens_since_last_log = 0
         self.data_loading_times.clear()
-        self.time_last_log = time.perf_counter()
-        self.step_last_log = step
+        self._window_start = _record_time()
         self.device_memory_monitor.reset_peak_stats()
 
     def log_validation(
         self, loss: float, step: int, extra_metrics: dict[str, Any] | None = None
     ):
-        time_delta = time.perf_counter() - self.time_last_log
+        time_delta = _elapsed_seconds(self._window_start, _record_time())
 
         device_mem_stats = self.device_memory_monitor.get_peak_stats()
 
@@ -622,7 +741,8 @@ class MetricsProcessor(Configurable):
         if extra_metrics:
             metrics.update(extra_metrics)
 
-        self.logger.log(metrics, step)
+        for metric_logger in self.loggers:
+            metric_logger.log(metrics, step)
 
         color = self.color
         logger.info(
@@ -633,10 +753,8 @@ class MetricsProcessor(Configurable):
             f"{color.blue}tps: {round(tps):,}{color.reset}"
         )
 
-        self.ntokens_since_last_log = 0
-        self.time_last_log = time.perf_counter()
         self.step_last_log = step
-        self.device_memory_monitor.reset_peak_stats()
 
     def close(self):
-        self.logger.close()
+        for metric_logger in self.loggers:
+            metric_logger.close()

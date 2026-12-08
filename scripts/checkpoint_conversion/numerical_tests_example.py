@@ -11,7 +11,7 @@ import torch
 import torch.distributed.checkpoint as dcp
 import torch.nn.functional as F
 from torchtitan.components.checkpointer import ModelWrapper
-from torchtitan.config import ConfigManager
+from torchtitan.config import ConfigLoader
 from torchtitan.observability.logging import init_logger
 
 from transformers import AutoModelForCausalLM
@@ -66,13 +66,9 @@ def forward_hf(model_name, model_path: str | None, input_ids):
 @torch.no_grad
 def forward_tt(model_name, config_name, checkpoint_path, test_set):
 
-    config_manager = ConfigManager()
-    config = config_manager.parse_args(
-        ["--module", model_name, "--config", config_name]
-    )
+    config = ConfigLoader().load(["--module", model_name, "--config", config_name])
 
     model_config = config.model  # pyrefly: ignore [missing-attribute]
-    model_config.update_from_config(config=config)
 
     model = model_config.build()
 
@@ -113,7 +109,7 @@ if __name__ == "__main__":
     hf_model_name = "meta-llama/Meta-Llama-3-8B"
 
     # tt params
-    model_name = "llama3"
+    model_name = "torchtitan_recipes.models.llama3"
     config_name = "llama3_8b"
     checkpoint_path = "outputs/test_checkpoint/step-0-fromhf"  # dcp checkpoint from convert_from_hf.py
     # dcp checkpoint from convert_from_hf.py without using sd_adapter's permute
@@ -123,15 +119,12 @@ if __name__ == "__main__":
     prompt_len = 8
     test_size = 100
 
-    config_manager = ConfigManager()
-    config = config_manager.parse_args(
-        ["--module", model_name, "--config", config_name]
-    )
+    config = ConfigLoader().load(["--module", model_name, "--config", config_name])
 
     from torchtitan.components.tokenizer import HuggingFaceTokenizer
 
-    # pyrefly: ignore [missing-argument, missing-attribute]
-    tokenizer = HuggingFaceTokenizer(config.hf_assets_path)
+    # pyrefly: ignore [missing-attribute]
+    tokenizer = HuggingFaceTokenizer(tokenizer_path=config.hf_assets_path)
 
     # Build test set of randomly generated token ids
     test_set = [

@@ -12,7 +12,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import cast, TYPE_CHECKING
+from typing import cast, Literal, TYPE_CHECKING
 
 import torch
 import torch.distributed as dist
@@ -43,13 +43,13 @@ class TorchFTManager(Configurable):
         enable: bool = False
         """
         Enable TorchFT integration. When TorchFT is enabled, HSDP will be used.
-        And --fault_tolerance.data_parallel_replicate_degree should be 1 and
-        --fault_tolerance.group_size will be used to control the maximum
+        Also, fault_tolerance.data_parallel_replicate_degree should be 1 and
+        fault_tolerance.group_size controls the maximum
         replicate group size as the replicate group size is dynamic.
         Note that this is still an experimental feature.
         """
 
-        process_group: str = "gloo"
+        process_group: Literal["gloo", "nccl"] = "gloo"
         """
         The process group to use for fault tolerance. Currently, only "gloo" and "nccl" are supported.
         """
@@ -58,6 +58,16 @@ class TorchFTManager(Configurable):
         """
         The process group will abort if operations don't succeed within this duration.
         Note: This currently only works with gloo process group.
+        """
+
+        timeout_ms: int = 60000
+        """
+        Timeout for torchft manager operations, including process group
+        reconfiguration. Keep it below comm.train_timeout_seconds: a rank blocked
+        in reconfiguration stops issuing its intra-replica collectives, so its
+        peers' watchdog aborts the replica if this timeout is longer. It also
+        bounds checkpoint transfer during recovery, so leave room for that.
+        TORCHFT_TIMEOUT_SEC overrides it.
         """
 
         replica_id: int = 0
@@ -149,32 +159,23 @@ class TorchFTManager(Configurable):
         process_group_timeout = timedelta(milliseconds=config.process_group_timeout_ms)
         if config.process_group == "gloo":
             pg = torchft.ProcessGroupGloo(timeout=process_group_timeout)
-            if config.use_pg_checkpoint_transport:
-                pg_checkpoint_transport = PGTransport(pg, timeout=process_group_timeout, device="cpu")
         elif config.process_group == "nccl":
             pg = torchft.ProcessGroupNCCL(timeout=process_group_timeout)
-            if config.use_pg_checkpoint_transport:
-                pg_checkpoint_transport = PGTransport(pg, timeout=process_group_timeout, device="cuda")
-        elif config.process_group == "mccl":
-            import torchcomms
-            from torchft.torchcomms import ProcessGroupTorchComms
-
-            comm = torchcomms.new_comm(
-                "mccl",
-                device=torch.device("cuda"),
-                name="mccl_ft",
-                timeout=process_group_timeout,
-                enable_reconfigure=True,
-            )
-            pg = ProcessGroupTorchComms(comm, timeout=process_group_timeout)
         else:
             raise ValueError(f"Unsupported process group: {config.process_group}")
+        checkpoint_transport = (
+            PGTransport(
+                pg,
+                timeout=process_group_timeout,
+                device="cpu" if config.process_group == "gloo" else "cuda",
+            )
+            if config.use_pg_checkpoint_transport
+            else None
+        )
 
         # If the training method is specific, then the quorum should be synchronous
         self.use_async_quorum = config.semi_sync_method is None
 
-        init_sync = not config.rank0_synchronization_only
-        checkpoint_transport = pg_checkpoint_transport if config.use_pg_checkpoint_transport else None
         self._manager = torchft.Manager(
             pg=pg,
             min_replica_size=config.min_replica_size,
@@ -182,11 +183,12 @@ class TorchFTManager(Configurable):
             state_dict=None,
             use_async_quorum=config.use_async_quorum and self.use_async_quorum,
             replica_id=f"torchtitan_ft_{config.replica_id}",
+            timeout=timedelta(milliseconds=config.timeout_ms),
             hostname=config.manager_hostname,
-            init_sync=init_sync,
+            init_sync=not config.rank0_synchronization_only,
             checkpoint_transport=checkpoint_transport,
             rank0_synchronization_only=config.rank0_synchronization_only,
-            copy_pseudogradients_to_cpu=config.copy_pseudogradients_to_cpu
+            copy_pseudogradients_to_cpu=config.copy_pseudogradients_to_cpu,
         )
         self.group_size = config.group_size
         self.replica_id = config.replica_id
@@ -206,9 +208,8 @@ class TorchFTManager(Configurable):
 
     @property
     def rank0_synchronization_only(self) -> bool:
-        if not hasattr(self, "_rank0_synchronization_only"):
-            return False
-        return self._rank0_synchronization_only
+        # A disabled manager returns before setting the field.
+        return getattr(self, "_rank0_synchronization_only", False)
 
     def get_dp_info(self, dp_degree: int, dp_rank: int) -> tuple[int, int]:
         if self.enabled:
@@ -377,4 +378,3 @@ def maybe_semi_sync_training(
                 f"Unknown training method: {semi_sync_method}, only 'diloco', 'local_sgd' and 'heloco' are supported."
             )
     return nullcontext()
-

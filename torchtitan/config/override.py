@@ -7,13 +7,13 @@
 """
 Configurable override mechanism.
 
-Swaps any ``Configurable`` (model components, optimizer, loss, dataloader, …)
-for an alternative implementation — without modifying config_registry functions
+Swaps any ``Configurable`` (model components, optimizer, loss, dataloader, etc.)
+for an alternative implementation without modifying recipe functions
 or any other in-repo code.
 
 An override author writes a Python module that registers a factory via the
 ``@override`` decorator, then the user activates it by listing that factory as
-``module.function`` in ``--override.imports``. Overrides are applied to the
+``module.function`` with ``--override``. Overrides are applied to the
 config tree(s) after config construction and before any ``build()``.
 
 Per-instance targeting is first-class: ``@override(..., fqns=[...])`` selects
@@ -26,7 +26,7 @@ By default, a target also matches subclasses of that Config class. Override
 authors can pass ``exact=True`` when the replacement is valid only for the
 target's concrete contract.
 
-See ``torchtitan/overrides/README.md`` for the full design document.
+See ``torchtitan/config/OVERRIDE.md`` for the full design document.
 """
 
 from __future__ import annotations
@@ -35,9 +35,12 @@ import importlib
 import json
 
 import logging
+from collections import defaultdict
 from dataclasses import dataclass, field, fields, is_dataclass
 from fnmatch import fnmatch
 from typing import Any, cast, TYPE_CHECKING, TypeVar
+
+from torchtitan.config.format import fold_indexed_paths
 
 logger = logging.getLogger(__name__)
 
@@ -54,9 +57,8 @@ _ConfigT = TypeVar("_ConfigT", bound="Configurable.Config")
 # One ``override.imports`` entry: a target string, or a ``(target, kwargs)``
 # tuple whose ``kwargs`` are forwarded to the override the target names. A target
 # is a ``module.function`` path -- the module plus the ``@override`` factory's
-# function name -- naming exactly one override. Kept as a runtime object (not
-# just an annotation) so the CLI parser can register a tyro rule keyed on
-# ``list[OverrideImport]``.
+# function name -- naming exactly one override. Kept as a runtime object so
+# callers can construct and inspect entries directly.
 OverrideImport = str | tuple[str, dict[str, Any]]
 
 
@@ -72,30 +74,27 @@ class OverrideConfig:
     whole-module form). An entry is either:
 
     - a target string, e.g.
-      ``"torchtitan.overrides.moe_token_dispatcher.hybridep_override"``; or
+      ``"torchtitan_recipes.overrides.fused_swiglu.fused_swiglu"``; or
     - a ``(target, kwargs)`` tuple, e.g.
       ``("my_pkg.triton_rope.triton_rope", {"block_size": 256})``. The ``kwargs``
       are passed to the override the target names, so two config trees can share
-      one override yet configure it differently (e.g. the RL trainer and
-      generator activate one HybridEP dispatch override with opposite capacity
-      factors).
+      one override yet configure it differently.
 
     Each target names exactly one override, so only the named overrides are
     applied (not the entire global registry) and no override is claimed twice. A
     target's module is imported once at startup, triggering the ``@override``
     decorators it defines.
 
-    On the CLI, ``--override.imports`` takes space- or comma-separated targets;
-    attach kwargs to a target with ``target=<json-object>`` (see
-    :func:`parse_cli_imports`), e.g. ``--override.imports
+    On the CLI, repeat ``--override`` for each target; attach kwargs to a target
+    with ``target=<json-object>`` (see :func:`parse_cli_imports`), e.g. ``--override
     'my_pkg.triton_rope.triton_rope={"block_size": 256}'``.
 
-    See ``torchtitan/overrides/README.md`` for details.
+    See ``torchtitan/config/OVERRIDE.md`` for details.
     """
 
 
 def parse_cli_imports(tokens: list[str]) -> list[OverrideImport]:
-    """Parse ``--override.imports`` CLI tokens into ``imports`` entries.
+    """Parse ``--override`` CLI tokens into ``imports`` entries.
 
     A target is a ``module.function`` path (see :class:`OverrideConfig`). Each
     token is one of:
@@ -126,14 +125,6 @@ def parse_cli_imports(tokens: list[str]) -> list[OverrideImport]:
         else:
             entries.extend(part for part in token.split(",") if part)
     return entries
-
-
-def format_cli_imports(entries: list[OverrideImport]) -> list[str]:
-    """Serialize ``imports`` entries back to CLI tokens (inverse of the parse)."""
-    return [
-        entry if isinstance(entry, str) else f"{entry[0]}={json.dumps(entry[1])}"
-        for entry in entries
-    ]
 
 
 @dataclass
@@ -204,14 +195,14 @@ def override(
     The decorated function takes the matched config as its first positional
     argument and returns its replacement. It may also declare keyword parameters
     (or ``**kwargs``); those are filled from the ``(target, kwargs)`` entry
-    that activated the override, letting one override be configured per actor
-    (e.g. trainer vs. generator). A kwarg the factory does not accept raises
+    that activated the override, letting one override be configured per
+    config tree. A kwarg the factory does not accept raises
     ``TypeError`` at apply time (normal Python argument binding).
 
     Example — fuse MoE only on the later layers::
 
         @override(target=MoE.Config,
-                  fqns=["layers.1[0-9].moe"],
+                  fqns=["layers.1[0-9].feed_forward"],
                   description="Vendor fused MoE")
         def vendor_moe(cfg: MoE.Config) -> VendorMoE.Config:
             return VendorMoE.Config(num_experts=cfg.num_experts, ...)
@@ -282,8 +273,8 @@ def derive(
 
     Example::
 
-        @override(target=RoPE.Config)
-        def triton_rope(cfg: RoPE.Config) -> TritonRoPE.Config:
+        @override(target=ComplexRoPE.Config)
+        def triton_rope(cfg: ComplexRoPE.Config) -> TritonRoPE.Config:
             return derive(cfg, TritonRoPE.Config, block_size=128)
     """
     if not (isinstance(target_cls, type) and is_dataclass(target_cls)):
@@ -318,7 +309,7 @@ def _resolve_target(target: str) -> tuple[str, str]:
 
     Every ``override.imports`` entry names exactly one override as
     ``module.function`` -- the module path plus the ``@override`` factory's
-    function name (e.g. ``"torchtitan.overrides.fused_swiglu.fused_swiglu"``).
+    function name (e.g. ``"torchtitan_recipes.overrides.fused_swiglu.fused_swiglu"``).
     The last dotted component is the function; the rest is the module, which is
     imported here to trigger its ``@override`` decorators.
     """
@@ -327,7 +318,7 @@ def _resolve_target(target: str) -> tuple[str, str]:
         raise ValueError(
             f"override.imports target '{target}' must be a 'module.function' "
             "path naming an @override factory (e.g. "
-            "'torchtitan.overrides.fused_swiglu.fused_swiglu')."
+            "'torchtitan_recipes.overrides.fused_swiglu.fused_swiglu')."
         )
     try:
         importlib.import_module(module)
@@ -459,7 +450,8 @@ def apply_overrides(
         config_root: The config tree to traverse and mutate in place. The
             trainer passes the top-level ``Trainer.Config``.
 
-    Returns a list of human-readable log lines describing each replacement.
+    Logs equivalent replacements together, folding indexed FQN ranges. Returns
+    a list of human-readable log lines describing each individual replacement.
     """
     # Each entry is a bare target string or a (target, kwargs) tuple; a target is
     # a module.function path (see OverrideConfig.imports). Resolve each to
@@ -477,6 +469,7 @@ def apply_overrides(
     _check_node_conflicts(claims)
 
     replacements: list[str] = []
+    groups: dict[tuple[str, str], list[str]] = defaultdict(list)
     for c in claims:
         # ``**{}`` for a bare (no-kwargs) entry is just ``factory(cfg)``; a kwarg
         # the factory does not accept raises TypeError here, naming the factory.
@@ -495,15 +488,22 @@ def apply_overrides(
             if c.kwargs
             else ""
         )
-        replacements.append(
-            f"[Override] {c.ov.name}: {c.fqn} "
+        transition = (
             f"{type(c.cfg).__qualname__} -> {type(new_cfg).__qualname__}{kwargs_note}"
         )
+        replacements.append(f"[Override] {c.ov.name}: {c.fqn} {transition}")
+        groups[c.ov.name, transition].append(c.fqn)
 
     if replacements:
-        for line in replacements:
-            logger.info(line)
-        logger.info(f"Applied {len(replacements)} override(s)")
+        for (factory, transition), fqns in groups.items():
+            logger.info(
+                "[Override] %s: %s matched=%d fqns=%s",
+                factory,
+                transition,
+                len(fqns),
+                fold_indexed_paths(fqns),
+            )
+        logger.info("Applied %d override(s)", len(replacements))
     elif override_config.imports:
         # The user asked for overrides but nothing matched — likely a wrong
         # `target` class, a `fqns` glob that matches no node, or a module that
@@ -514,6 +514,9 @@ def apply_overrides(
             f"whose `target` and `fqns` match nodes in the config tree."
         )
 
+    # Replacements are assigned after construction, so the first __post_init__
+    # did not see them. Configs with nothing to check inherit the base no-op.
+    config_root.__post_init__()
     return replacements
 
 

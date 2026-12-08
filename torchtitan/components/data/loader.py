@@ -7,17 +7,22 @@
 """Grain-backed TorchTitan dataloader."""
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import Any
 
 import grain.python as grain
-import tyro
 from grain import experimental as grain_experimental
 from torch.distributed.checkpoint.stateful import Stateful
-
+from torchtitan.components.data.balancing import (
+    MicrobatchBalancer,
+    MicrobatchBalancingIterDataset,
+)
 from torchtitan.components.data.collators import Collator, TextCollator
 from torchtitan.components.data.dataset import DatasetConfig
+
+from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
+from torchtitan.components.data.packing import ConcatThenSplitPackingConfig
 from torchtitan.components.data.types import (
     DatasetBuildContext,
     DatasetIterationPolicy,
@@ -47,10 +52,14 @@ class BaseDataLoader(Stateful, ABC, Configurable):
 
     @dataclass(kw_only=True, slots=True)
     class Config(Configurable.Config):
-        max_num_documents: Annotated[int | None, tyro.conf.Suppress] = None
+        max_num_documents: int | None = None
         """Maximum non-padding document segments in one local token microbatch."""
+        num_mtp_layers: int = 0
+        """Model-derived MTP depth used while preparing token counts."""
 
         def __post_init__(self) -> None:
+            if self.num_mtp_layers < 0:
+                raise ValueError("num_mtp_layers must be non-negative")
             if self.max_num_documents is not None and self.max_num_documents <= 0:
                 raise ValueError("max_num_documents must be positive")
 
@@ -67,21 +76,41 @@ class GrainDataLoader(BaseDataLoader):
 
     @dataclass(kw_only=True, slots=True)
     class Config(BaseDataLoader.Config):
-        dataset: Annotated[DatasetConfig, tyro.conf.Suppress]
-        collator: Annotated[Collator.Config, tyro.conf.Suppress] = field(
-            default_factory=TextCollator.Config
-        )
+        dataset: DatasetConfig
+        per_sample_pad_multiple: int = 1
+        """Pad each emitted document segment to this multiple after shifting labels
+        and splitting. 1 leaves lengths unchanged; larger values require
+        document-aware packing."""
+        collator: Collator.Config = field(default_factory=TextCollator.Config)
         seed: int = 42
-        shuffle: Annotated[bool, tyro.conf.Suppress] = True
-        repeat: Annotated[bool, tyro.conf.Suppress] = True
-        streaming_shuffle_buffer_size: Annotated[int, tyro.conf.Suppress] = 1_000
+        shuffle: bool = True
+        repeat: bool = True
+        streaming_shuffle_buffer_size: int = 1_000
         """Streaming rows retained per rank for approximate shuffling."""
-        read_options: Annotated[grain.ReadOptions, tyro.conf.Suppress] = field(
-            default_factory=grain.ReadOptions
-        )
+        read_options: grain.ReadOptions = field(default_factory=grain.ReadOptions)
         """Concurrent indexed reads used when a `MapDataset` becomes an `IterDataset`."""
-        num_prefetch_microbatches: Annotated[int, tyro.conf.Suppress] = 2
+        num_prefetch_microbatches: int = 2
         """Collated microbatches queued per rank for trainer consumption."""
+        balancer: MicrobatchBalancer.Config | None = None
+        """Reorder each window of collated microbatches so that data-parallel
+        ranks run similar-cost microbatches in the same step, e.g.
+        ``LocalBalancer.Config()``. None keeps the packed order."""
+
+        def __post_init__(self) -> None:
+            BaseDataLoader.Config.__post_init__(self)
+            if self.per_sample_pad_multiple < 1:
+                raise ValueError("per_sample_pad_multiple must be positive")
+            if self.per_sample_pad_multiple == 1:
+                return
+            if self.max_num_documents is None:
+                raise ValueError(
+                    "per_sample_pad_multiple requires max_num_documents so documents "
+                    "are emitted as separate segments."
+                )
+            if not isinstance(self.dataset, ConcatThenSplitPackingConfig):
+                raise ValueError(
+                    "per_sample_pad_multiple requires ConcatThenSplitPackingConfig."
+                )
 
     def __init__(
         self,
@@ -92,6 +121,9 @@ class GrainDataLoader(BaseDataLoader):
         tokenizer: BaseTokenizer,
         max_context_length: int,
         num_tokens_per_microbatch: int,
+        vision_processor: VisionProcessor | None = None,
+        build_mrope_positions: bool = False,
+        dp_ranks: Sequence[int] | None = None,
         **kwargs: Any,
     ) -> None:
         del kwargs
@@ -118,6 +150,10 @@ class GrainDataLoader(BaseDataLoader):
             num_tokens_per_microbatch=num_tokens_per_microbatch,
             read_options=read_options,
             max_num_documents=config.max_num_documents,
+            num_mtp_layers=config.num_mtp_layers,
+            per_sample_pad_multiple=config.per_sample_pad_multiple,
+            vision_processor=vision_processor,
+            build_mrope_positions=build_mrope_positions,
         )
         dataset_iteration_policy = DatasetIterationPolicy(
             seed=config.seed,
@@ -150,6 +186,15 @@ class GrainDataLoader(BaseDataLoader):
             drop_remainder=config.repeat,
             batch_fn=collator,
         )
+
+        self._balancer: MicrobatchBalancer | None = None
+        if config.balancer is not None:
+            # Built on every rank's main thread: balancers that communicate
+            # create their process groups here.
+            balancer = self._balancer = config.balancer.build(
+                dp_rank=dp_rank, dp_world_size=dp_world_size, dp_ranks=dp_ranks
+            )
+            dataset = MicrobatchBalancingIterDataset(dataset, balancer=balancer)
 
         # Queue completed microbatches while the trainer consumes the previous one.
         dataset = grain_experimental.ThreadPrefetchIterDataset(
@@ -189,4 +234,6 @@ class GrainDataLoader(BaseDataLoader):
             raise
 
     def close(self) -> None:
+        if self._balancer is not None:
+            self._balancer.close()  # unblock the prefetch thread first
         self._iterator.close()
