@@ -26,10 +26,6 @@ import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 import torch.nn as nn
-from torch.distributed.checkpoint.state_dict import (
-    get_optimizer_state_dict,
-    set_optimizer_state_dict,
-)
 from torch.distributed.tensor import distribute_tensor, DTensor
 
 from torchtitan.components.checkpointer import (
@@ -97,35 +93,35 @@ OUTER = "diloco"
 class DiLoCoOuterState:
     """DiLoCo's outer state, kept in full checkpoints (PanocularAI fork, FORK-DELTA.md).
 
-    Per fragment: the outer optimizer's state (its Nesterov momentum) and
-    ``original_parameters``, the global weights the next pseudo-gradient is measured
-    from. torchft sends both to a healing replica but never writes them to disk, so a
-    cold restart used to rebuild them: fresh momentum, and the loaded weights as the
-    reference. Saved as the parameters are, sharded, so a replica of another layout
-    loads them.
+    Per fragment: the outer optimizer's momentum (SGD keeps nothing else; its
+    hyperparameters come from the config) and ``original_parameters``, the global
+    weights the next pseudo-gradient is measured from. torchft sends both to a
+    healing replica but never writes them to disk, so a cold restart used to rebuild
+    them: fresh momentum, and the loaded weights as the reference. Both are keyed by
+    parameter name and saved sharded like the parameters, so a replica of another
+    layout loads them. (By name, not through ``get_optimizer_state_dict``: a fragment
+    built by ``module_split`` holds modules under dotted names like ``layers.0``,
+    which its FQN lookup can't walk.)
     """
 
     def __init__(self, diloco: Any) -> None:
         self._fragments = diloco._fragments
-        # A fresh SGD has no momentum until its first step; a save made before then
-        # would lack the keys a load expects, and a load into it would fill nothing.
-        # A zero buffer steps exactly as a missing one does.
+        # A fresh SGD has no momentum until its first step. A zero buffer steps exactly
+        # as a missing one does, and gives a save made before then the keys a load
+        # expects, and a load a tensor to fill.
         for f in self._fragments:
-            get_optimizer_state_dict(f._model_fragment, f._outer_optimizer)
-            if len(f._outer_optimizer.state) != sum(
-                1 for p in f._model_fragment.parameters() if p.requires_grad
-            ):
-                raise RuntimeError(
-                    "DiLoCo's outer optimizer has no state for some parameters: its "
-                    "outer state cannot be saved"
-                )
+            for _, p in _trained(f):
+                state = f._outer_optimizer.state[p]
+                if state.get("momentum_buffer") is None:
+                    state["momentum_buffer"] = torch.zeros_like(p.detach())
 
     def state_dict(self) -> dict[str, Any]:
         return {
             f"fragment_{i}": {
-                "outer_optimizer": get_optimizer_state_dict(
-                    f._model_fragment, f._outer_optimizer
-                ),
+                "momentum": {
+                    name: f._outer_optimizer.state[p]["momentum_buffer"]
+                    for name, p in _trained(f)
+                },
                 "original_parameters": {
                     name: _placed_like(f.original_parameters[name], p)
                     for name, p in f._model_fragment.named_parameters()
@@ -135,12 +131,12 @@ class DiLoCoOuterState:
         }
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        # DCP has loaded in place into the tensors ``state_dict`` handed it. Those are
+        # the momentum buffers themselves, but under FSDP a reference weight is a copy:
+        # torchft keeps it on the CPU, and ``DTensor.from_local`` moves it to the
+        # mesh's GPU. Copy the references back.
         for i, f in enumerate(self._fragments):
-            state = state_dict[f"fragment_{i}"]
-            set_optimizer_state_dict(
-                f._model_fragment, f._outer_optimizer, state["outer_optimizer"]
-            )
-            for name, t in state["original_parameters"].items():
+            for name, t in state_dict[f"fragment_{i}"]["original_parameters"].items():
                 local = t.to_local() if isinstance(t, DTensor) else t
                 f.original_parameters[name].copy_(local)
         logger.info(
@@ -160,6 +156,18 @@ class DiLoCoOuterState:
         return total**0.5
 
 
+def _trained(fragment: Any) -> list[tuple[str, torch.Tensor]]:
+    """The fragment's parameters its outer optimizer steps, by name."""
+    stepped = {
+        id(p) for g in fragment._outer_optimizer.param_groups for p in g["params"]
+    }
+    return [
+        (name, p)
+        for name, p in fragment._model_fragment.named_parameters()
+        if id(p) in stepped
+    ]
+
+
 def _placed_like(local: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
     """``local``, this rank's shard of ``param``, as a DTensor placed like ``param``:
     plain tensors of one name on every rank would be saved once, as if replicated."""
@@ -175,10 +183,28 @@ def _placed_like(local: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
     )
 
 
-def _holds(checkpoint_id: str, key: str) -> bool:
-    """Whether the DCP checkpoint at ``checkpoint_id`` holds state under ``key``."""
-    metadata = dcp.FileSystemReader(checkpoint_id).read_metadata()
-    return any(fqn.startswith(f"{key}.") for fqn in metadata.state_dict_metadata)
+def _outer_mismatch(checkpoint_id: str, state: DiLoCoOuterState) -> str | None:
+    """Why the checkpoint at ``checkpoint_id`` can't give ``state`` its outer state, or
+    None: it holds none, or one split into other fragments (another
+    ``num_fragments``, or a model split another way)."""
+    fqns = dcp.FileSystemReader(checkpoint_id).read_metadata().state_dict_metadata
+    saved: dict[str, set[str]] = {}
+    for fqn in fqns:
+        parts = fqn.split(".", 3)
+        if parts[0] == OUTER and len(parts) == 4 and parts[2] == "original_parameters":
+            saved.setdefault(parts[1], set()).add(parts[3])
+    if not saved:
+        return "it holds no DiLoCo outer state (saved before saves kept it)"
+    live = {
+        f"fragment_{i}": set(f.original_parameters)
+        for i, f in enumerate(state._fragments)
+    }
+    if saved != live:
+        return (
+            f"its DiLoCo outer state is split into {len(saved)} fragment(s) of other "
+            f"parameters than this run's {len(live)}"
+        )
+    return None
 
 
 class TorchFTCheckpointManager(CheckpointManager):
@@ -351,11 +377,14 @@ class TorchFTCheckpointManager(CheckpointManager):
     ) -> None:
         if not from_hf and OPTIMIZER in states:
             self._resumed_from = checkpoint_id
-        if OUTER in states and not _holds(checkpoint_id, OUTER):
+        mismatch = (
+            _outer_mismatch(checkpoint_id, states[OUTER]) if OUTER in states else None
+        )
+        if mismatch is not None:
             logger.warning(
-                "%s holds no DiLoCo outer state (saved before saves kept it): the "
-                "outer momentum starts over",
+                "%s: %s, so DiLoCo's outer momentum starts over",
                 checkpoint_id,
+                mismatch,
             )
             states = {k: v for k, v in states.items() if k != OUTER}
             if not states:

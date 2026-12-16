@@ -9,6 +9,7 @@
 import logging
 from unittest.mock import create_autospec
 
+import pytest
 import torch
 import torch.distributed.checkpoint as dcp
 from torch import nn
@@ -17,11 +18,23 @@ from torchft.local_sgd import DiLoCo
 from torchft.manager import Manager
 from torchft.work import _DummyWork
 
+from torchtitan.experiments.torchft import checkpoint
 from torchtitan.experiments.torchft.checkpoint import (
     DiLoCoOuterState,
     OUTER,
     TorchFTCheckpointManager,
 )
+from torchtitan.experiments.torchft.diloco.utils import module_split
+
+
+class _Model(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.layers = nn.ModuleDict({"0": nn.Linear(3, 4), "1": nn.Linear(4, 4)})
+        self.out = nn.Linear(4, 2)
+
+    def forward(self, x):
+        return self.out(torch.relu(self.layers["1"](torch.relu(self.layers["0"](x)))))
 
 
 def _manager():
@@ -30,17 +43,34 @@ def _manager():
     manager.allreduce.side_effect = lambda t, should_quantize=False: _DummyWork(t)
     manager._use_async_quorum = False
     manager._rank0_synchronization_only = False
-    manager.current_step.return_value = 0
-    manager.should_commit.return_value = True
+    committed = [0]  # as torchft's manager: a commit advances the step, which picks
+    # the next fragment to sync
+
+    def commit(*_args, **_kwargs):
+        committed[0] += 1
+        return True
+
+    manager.should_commit.side_effect = commit
+    manager.current_step.side_effect = lambda: committed[0]
     return manager
 
 
-def _diloco(seed: int):
+def _diloco(seed: int, fragments: int = 1):
+    """A DiLoCo whose fragments are built as the trainer builds them (``module_split``:
+    modules under dotted names like ``layers.0``)."""
     torch.manual_seed(seed)
-    model = nn.Sequential(nn.Linear(3, 4), nn.ReLU(), nn.Linear(4, 2))
+    model = _Model()
+    parts = (
+        [model]
+        if fragments == 1
+        else module_split(model, [["layers.0"], ["layers.1", "out"]])
+    )
     inner = torch.optim.AdamW(model.parameters(), lr=1e-2)
-    outer = torch.optim.SGD(model.parameters(), lr=0.7, momentum=0.9, nesterov=True)
-    diloco = DiLoCo(_manager(), [model], inner, outer, sync_every=2)
+    outers = [
+        torch.optim.SGD(p.parameters(), lr=0.7, momentum=0.9, nesterov=True)
+        for p in parts
+    ]
+    diloco = DiLoCo(_manager(), parts, inner, outers, sync_every=2 * fragments)
     return model, inner, diloco
 
 
@@ -51,37 +81,54 @@ def _step(model, inner):
 
 
 def _momentum(diloco):
-    opt = diloco._fragments[0]._outer_optimizer
     return [
-        opt.state[p]["momentum_buffer"].clone() for p in opt.param_groups[0]["params"]
+        f._outer_optimizer.state[p]["momentum_buffer"].clone()
+        for f in diloco._fragments
+        for p in f._outer_optimizer.param_groups[0]["params"]
     ]
 
 
 def _reference(diloco):
-    return {k: v.clone() for k, v in diloco._fragments[0].original_parameters.items()}
+    return [
+        {k: v.clone() for k, v in f.original_parameters.items()}
+        for f in diloco._fragments
+    ]
 
 
+@pytest.mark.parametrize("fragments", [1, 2])
 def test_a_save_gives_a_cold_restart_the_outer_momentum_and_the_global_weights(
-    tmp_path,
+    tmp_path, fragments
 ):
-    model, inner, diloco = _diloco(0)
+    model, inner, diloco = _diloco(0, fragments)
     with diloco:
-        _step(model, inner)
-        _step(model, inner)  # an outer step: momentum and a new global
+        for _ in range(2 * fragments):
+            _step(model, inner)  # every fragment takes an outer step
         _step(model, inner)  # local weights move off the global
         saved = DiLoCoOuterState(diloco)
-        assert saved.momentum_norm() > 0
+        assert all(m.abs().sum() > 0 for m in _momentum(diloco))
         dcp.save({OUTER: saved}, checkpoint_id=str(tmp_path))
         momentum, reference = _momentum(diloco), _reference(diloco)
-    assert not torch.equal(next(iter(reference.values())), model[0].weight.detach())
+    assert not torch.equal(
+        reference[0]["layers.0.weight"], model.layers["0"].weight.detach()
+    )
 
-    _, _, fresh = _diloco(1)  # a cold restart: other weights, no momentum
+    _, _, fresh = _diloco(1, fragments)  # a cold restart: other weights, no momentum
     restored = DiLoCoOuterState(fresh)
     assert restored.momentum_norm() == 0
     dcp.load({OUTER: restored}, checkpoint_id=str(tmp_path))
     for got, want in zip(_momentum(fresh), momentum, strict=True):
         torch.testing.assert_close(got, want)
     torch.testing.assert_close(_reference(fresh), reference)
+
+
+def test_a_reference_loaded_into_a_copy_reaches_the_fragment(tmp_path, monkeypatch):
+    """Under FSDP the reference DCP loads is a GPU copy of torchft's CPU backup."""
+    _, _, diloco = _diloco(0)
+    dcp.save({OUTER: DiLoCoOuterState(diloco)}, checkpoint_id=str(tmp_path))
+    monkeypatch.setattr(checkpoint, "_placed_like", lambda local, _: local.clone())
+    _, _, fresh = _diloco(1)
+    dcp.load({OUTER: DiLoCoOuterState(fresh)}, checkpoint_id=str(tmp_path))
+    torch.testing.assert_close(_reference(fresh), _reference(diloco))
 
 
 def test_a_save_before_the_first_outer_step_loads(tmp_path):
@@ -110,13 +157,13 @@ def test_a_resumed_trainer_gets_the_outer_state_and_an_older_save_starts_it_over
     with diloco:
         _step(model, inner)
         _step(model, inner)
-        dcp.save({OUTER: DiLoCoOuterState(diloco)}, checkpoint_id=str(tmp_path / "new"))
-    dcp.save(
-        {"lr_scheduler": {"step": torch.tensor(8)}}, checkpoint_id=str(tmp_path / "old")
-    )
+        new = str(tmp_path / "new")
+        dcp.save({OUTER: DiLoCoOuterState(diloco)}, checkpoint_id=new)
+    old = str(tmp_path / "old")
+    dcp.save({"lr_scheduler": {"step": torch.tensor(8)}}, checkpoint_id=old)
 
     _, _, fresh = _diloco(1)
-    resumed = _checkpointer(str(tmp_path / "new"))
+    resumed = _checkpointer(new)
     resumed.track_outer_state(fresh)
     assert isinstance(resumed.states[OUTER], DiLoCoOuterState)  # later saves keep it
     for got, want in zip(_momentum(fresh), _momentum(diloco), strict=True):
@@ -125,13 +172,24 @@ def test_a_resumed_trainer_gets_the_outer_state_and_an_older_save_starts_it_over
     _, _, other = _diloco(2)
     before = _reference(other)
     with caplog.at_level(logging.WARNING):
-        _checkpointer(str(tmp_path / "old")).track_outer_state(other)
+        _checkpointer(old).track_outer_state(other)
     assert "holds no DiLoCo outer state" in caplog.text
-    torch.testing.assert_close(
-        _reference(other), before
-    )  # its own weights stay the reference
+    torch.testing.assert_close(_reference(other), before)  # its own weights stay
     assert DiLoCoOuterState(other).momentum_norm() == 0
 
     started = _checkpointer(None)  # a fresh start loads nothing, and saves from now on
     started.track_outer_state(other)
     assert OUTER in started.states
+
+
+def test_a_save_split_into_other_fragments_starts_the_momentum_over(tmp_path, caplog):
+    """A two-fragment run resumed as a one-fragment run (heterogeneous islands)."""
+    _, _, two = _diloco(0, fragments=2)
+    dcp.save({OUTER: DiLoCoOuterState(two)}, checkpoint_id=str(tmp_path))
+
+    _, _, one = _diloco(1)
+    before = _reference(one)
+    with caplog.at_level(logging.WARNING):
+        _checkpointer(str(tmp_path)).track_outer_state(one)
+    assert "split into 2 fragment(s)" in caplog.text
+    torch.testing.assert_close(_reference(one), before)
