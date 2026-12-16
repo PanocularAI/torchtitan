@@ -360,6 +360,7 @@ class TestFTCheckpointManager(unittest.TestCase):
             ema=ema,
             state_dict=state_dict,
             load_state_dict=load_state_dict,
+            checkpoint=checkpoint,
         )
 
     def test_optimizer_cache_metadata_changes_only_after_explicit_refresh(self):
@@ -391,6 +392,20 @@ class TestFTCheckpointManager(unittest.TestCase):
         for key, tensor in cached_tensors.items():
             with self.subTest(state_key=key):
                 self.assertIs(cached_state[key], tensor)
+
+    def test_a_full_save_writes_the_learning_rate_in_effect(self):
+        # PanocularAI fork: a save, not only a heal, must refresh the cached scalars.
+        replica = self._build_replica(replica_id=0)
+        replica.optimizer.optimizers[0].param_groups[0]["lr"] = 0.04  # the scheduler's
+        saved_lrs = []
+
+        def save(*_args, **_kwargs):
+            saved_lrs.append(replica.optimizer.state_dict()["param_groups.weight.lr"])
+            return True
+
+        with mock.patch.object(CheckpointManager, "_save", side_effect=save):
+            self.assertTrue(replica.checkpoint._save(curr_step=1))
+        self.assertEqual(saved_lrs, [0.04])
 
     def test_live_sync_includes_ema_when_configured(self):
         """Regression test: the state_dict()/load_state_dict() closures used
