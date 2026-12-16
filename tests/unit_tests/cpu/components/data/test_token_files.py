@@ -160,6 +160,15 @@ def test_resized_islands_read_each_sample_of_a_block_once(tmp_path):
         ld.close()
 
 
+def test_a_slice_of_another_size_than_the_island_reads_is_refused(tmp_path):
+    path = _write(tmp_path, range(10_001))
+    loader = _loader(path, step_samples=12, offset=4, island_samples=8)
+    loader.seek(0, microbatches_per_step=2, dp_rank=0, dp_size=2)  # 2 x 2 x 2 = 8
+    with pytest.raises(ValueError, match="reads 4 samples per step.*holds 8"):
+        loader.seek(0, microbatches_per_step=1, dp_rank=0, dp_size=2)
+    loader.close()
+
+
 def test_a_jump_in_step_rereads_from_there(tmp_path):
     """A replica that heals from a peer takes the peer's step mid-run."""
     path = _write(tmp_path, range(10_001))

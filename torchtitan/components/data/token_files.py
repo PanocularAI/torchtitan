@@ -33,6 +33,7 @@ and a replica that heals from a peer takes the peer's step mid-run.
 """
 
 import json
+import logging
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,6 +49,8 @@ from torchtitan.components.data.loader import BaseDataLoader
 from torchtitan.components.data.types import DatasetBuildContext, TrainingMicrobatch
 from torchtitan.components.loss import IGNORE_INDEX
 from torchtitan.components.tokenizer import BaseTokenizer
+
+logger = logging.getLogger(__name__)
 
 INDEX = "index.json"
 FORMAT = 1
@@ -186,6 +189,10 @@ class TokenFileDataLoader(BaseDataLoader):
         alone (its own samples per step)."""
         offset: int = 0
         """Where this island's samples start in each step's block."""
+        island_samples: int | None = None
+        """Samples this island reads per step, as whoever laid out the slices counted
+        them. The loader refuses to read a slice of another size, which would run into
+        the next island's or leave samples unread. None: not checked."""
         seed: int = 42
         shuffle: bool = True
         num_prefetch_microbatches: int = 2
@@ -236,6 +243,7 @@ class TokenFileDataLoader(BaseDataLoader):
         self._iterator: Iterator[TrainingMicrobatch] | None = None
         self._origin: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._pulled = 0
+        self._logged = False
 
     def seek(
         self, step: int, *, microbatches_per_step: int, dp_rank: int, dp_size: int
@@ -250,6 +258,13 @@ class TokenFileDataLoader(BaseDataLoader):
         if self._iterator is not None and self._position() == here:
             return
         island = microbatches_per_step * self._samples_per_microbatch * dp_size
+        expected = self._config.island_samples
+        if expected is not None and island != expected:
+            raise ValueError(
+                f"this island reads {island} samples per step ({microbatches_per_step} "
+                f"microbatches of {self._samples_per_microbatch} on {dp_size} DP ranks), "
+                f"but its slice of the token files holds {expected}"
+            )
         step_samples = self._config.step_samples or island
         rank_positions(  # refuses a slice that does not fit
             step,
@@ -260,6 +275,19 @@ class TokenFileDataLoader(BaseDataLoader):
             dp_size=dp_size,
         )
         self._close_iterator()
+        if not self._logged:
+            self._logged = True
+            logger.info(
+                "token files %s: from step %d, this island reads samples [%d, %d) of "
+                "every %d; DP rank %d of %d",
+                self._config.path,
+                step,
+                self._config.offset,
+                self._config.offset + island,
+                step_samples,
+                dp_rank,
+                dp_size,
+            )
 
         def microbatch(t: int) -> TrainingMicrobatch:
             positions = rank_positions(
