@@ -50,8 +50,16 @@ def _manager():
         committed[0] += 1
         return True
 
+    def load(state):
+        committed[0] = state["step"]
+
     manager.should_commit.side_effect = commit
     manager.current_step.side_effect = lambda: committed[0]
+    manager.state_dict.side_effect = lambda: {
+        "step": committed[0],
+        "batches_committed": 2 * committed[0],
+    }
+    manager.load_state_dict.side_effect = load
     return manager
 
 
@@ -119,6 +127,42 @@ def test_a_save_gives_a_cold_restart_the_outer_momentum_and_the_global_weights(
     for got, want in zip(_momentum(fresh), momentum, strict=True):
         torch.testing.assert_close(got, want)
     torch.testing.assert_close(_reference(fresh), reference)
+
+
+def test_a_resumed_replica_keeps_torchfts_step(tmp_path):
+    """At a first quorum the replica at the highest step is the one healed from: a
+    resumed replica must outrank a fresh one beside it, not tie with it at 0."""
+    model, inner, diloco = _diloco(0, fragments=2)
+    with diloco:
+        for _ in range(4):
+            _step(model, inner)
+    assert diloco._manager.current_step() == 2
+    dcp.save({OUTER: DiLoCoOuterState(diloco)}, checkpoint_id=str(tmp_path))
+
+    _, _, fresh = _diloco(1, fragments=2)
+    dcp.load({OUTER: DiLoCoOuterState(fresh)}, checkpoint_id=str(tmp_path))
+    fresh._manager.load_state_dict.assert_called_once_with(
+        {"step": 2, "batches_committed": 4}
+    )
+    assert fresh._manager.current_step() == 2
+
+
+def test_a_save_without_torchfts_step_starts_the_outer_state_over(tmp_path, caplog):
+    """A save from before the step was kept: loading it would fail on the missing key."""
+    model, inner, diloco = _diloco(0)
+    with diloco:
+        _step(model, inner)
+        _step(model, inner)
+    state = DiLoCoOuterState(diloco).state_dict()
+    del state["manager"]
+    dcp.save({OUTER: state}, checkpoint_id=str(tmp_path))
+
+    _, _, fresh = _diloco(1)
+    with caplog.at_level(logging.WARNING):
+        _checkpointer(str(tmp_path)).track_outer_state(fresh)
+    assert "holds no DiLoCo outer state" in caplog.text
+    assert DiLoCoOuterState(fresh).momentum_norm() == 0
+    assert fresh._manager.current_step() == 0
 
 
 def test_a_reference_loaded_into_a_copy_reaches_the_fragment(tmp_path, monkeypatch):

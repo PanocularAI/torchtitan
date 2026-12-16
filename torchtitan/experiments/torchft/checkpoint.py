@@ -102,10 +102,16 @@ class DiLoCoOuterState:
     layout loads them. (By name, not through ``get_optimizer_state_dict``: a fragment
     built by ``module_split`` holds modules under dotted names like ``layers.0``,
     which its FQN lookup can't walk.)
+
+    Also torchft's step (syncs committed): at a first quorum the replicas at the
+    highest step are the ones the others heal from, and at step 0 torchft picks one by
+    replica id. A resumed replica that kept step 0 could be healed from a fresh one
+    beside it, and lose the state it loaded.
     """
 
     def __init__(self, diloco: Any) -> None:
         self._fragments = diloco._fragments
+        self._manager = diloco._manager
         # A fresh SGD has no momentum until its first step. A zero buffer steps exactly
         # as a missing one does, and gives a save made before then the keys a load
         # expects, and a load a tensor to fill.
@@ -116,7 +122,7 @@ class DiLoCoOuterState:
                     state["momentum_buffer"] = torch.zeros_like(p.detach())
 
     def state_dict(self) -> dict[str, Any]:
-        return {
+        state: dict[str, Any] = {
             f"fragment_{i}": {
                 "momentum": {
                     name: f._outer_optimizer.state[p]["momentum_buffer"]
@@ -129,6 +135,10 @@ class DiLoCoOuterState:
             }
             for i, f in enumerate(self._fragments)
         }
+        state["manager"] = {
+            k: torch.tensor(v) for k, v in self._manager.state_dict().items()
+        }
+        return state
 
     def load_state_dict(self, state_dict: dict[str, Any]) -> None:
         # DCP has loaded in place into the tensors ``state_dict`` handed it. Those are
@@ -139,9 +149,14 @@ class DiLoCoOuterState:
             for name, t in state_dict[f"fragment_{i}"]["original_parameters"].items():
                 local = t.to_local() if isinstance(t, DTensor) else t
                 f.original_parameters[name].copy_(local)
+        self._manager.load_state_dict(
+            {k: int(v) for k, v in state_dict["manager"].items()}
+        )
         logger.info(
-            "restored DiLoCo's outer state: momentum norm %.6g on this rank",
+            "restored DiLoCo's outer state: momentum norm %.6g on this rank, "
+            "torchft step %d",
             self.momentum_norm(),
+            self._manager.current_step(),
         )
 
     def momentum_norm(self) -> float:
@@ -193,7 +208,7 @@ def _outer_mismatch(checkpoint_id: str, state: DiLoCoOuterState) -> str | None:
         parts = fqn.split(".", 3)
         if parts[0] == OUTER and len(parts) == 4 and parts[2] == "original_parameters":
             saved.setdefault(parts[1], set()).add(parts[3])
-    if not saved:
+    if not saved or f"{OUTER}.manager.step" not in fqns:
         return "it holds no DiLoCo outer state (saved before saves kept it)"
     live = {
         f"fragment_{i}": set(f.original_parameters)
