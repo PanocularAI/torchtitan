@@ -964,7 +964,10 @@ class TrainingEngine(Configurable, torch.distributed.checkpoint.stateful.Statefu
             self.loss,
             current_step=current_step,
         )
-        self.num_completed_steps = current_step
+        # PanocularAI fork (FORK-DELTA.md): count on from the step optim.step leaves. A
+        # TorchFT replica that heals from a peer loads the peer's train state inside it;
+        # writing back the step it started with would undo that.
+        self.num_completed_steps += 1
         return grad_norm
 
     def state_dict(self) -> dict[str, Any]:

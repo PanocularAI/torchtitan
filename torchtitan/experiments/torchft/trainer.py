@@ -160,6 +160,14 @@ class FaultTolerantTrainingEngine(TrainingEngine):
         )
 
 
+def _is_diloco(semi_sync: object) -> bool:
+    if semi_sync is None:
+        return False
+    from torchft import local_sgd
+
+    return isinstance(semi_sync, local_sgd.DiLoCo)
+
+
 class FaultTolerantTrainer(Configurable):
     @dataclass(kw_only=True, slots=True)
     class Config(Trainer.Config):
@@ -554,8 +562,15 @@ class FaultTolerantTrainer(Configurable):
                 # heloco refuses PP: it splits named_parameters() itself, so
                 # no gather reassembles the PS's full-model wire layout.
                 pp_enabled=engine.parallelism_context.pp_enabled,
-            ),
+            ) as semi_sync,
         ):
+            # PanocularAI fork (FORK-DELTA.md): saves keep DiLoCo's outer state, and a
+            # resumed trainer gets it back, now that DiLoCo exists.
+            checkpointer = getattr(engine, "checkpointer", None)
+            if isinstance(checkpointer, TorchFTCheckpointManager) and _is_diloco(
+                semi_sync
+            ):
+                checkpointer.track_outer_state(semi_sync)
             data_iterator = self.microbatch_generator(self.dataloader)
             while self.should_continue_training():
                 try:
