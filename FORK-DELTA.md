@@ -33,6 +33,7 @@ is what keeps upstream syncs cheap.
 | `tests/rl/unit_tests/cpu/test_work_buffer_pause.py` | `pause()` blocks admission, `resume()` and `close()` wake it. |
 | `torchtitan/experiments/transformers_modeling_backend/tests/test_tied_checkpoint.py` | The checkpoint's tie flag wins over the model config's. |
 | `tests/unit_tests/cpu/models/common/test_attn_gym_meta_build.py` | Meta builds skip the backend check; real builds don't. |
+| `torchtitan/components/data/token_files.py` (+ `tests/unit_tests/cpu/components/data/test_token_files.py`) | `TokenFileDataLoader`: pretokenized uint32 token files read at a position that follows the step (seed, step, island slice, DP rank), with no saved data cursor. Resumes after a change of GPUs per island and gives islands of different sizes disjoint samples. The trainer must call `seek()` before each step (the engine does). The tests check parity with packed raw text. |
 
 ## The engine owns the decentralized primitives
 
