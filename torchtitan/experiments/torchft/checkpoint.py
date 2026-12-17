@@ -10,6 +10,7 @@ Adds TorchFT fault tolerance support on top of the base CheckpointManager:
 - Per-replica dataloader checkpointing (``_ft_save`` / ``_ft_load``)
 - ``participating_rank`` guards so only one replica saves the full checkpoint
 - ``ft_manager.set_state_dict_fns`` for in-memory state transfer between replicas
+- DiLoCo's outer state in full checkpoints (``DiLoCoOuterState``, PanocularAI fork)
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from typing import Any, cast
 
 import torch
 import torch.distributed as dist
+import torch.distributed.checkpoint as dcp
 import torch.nn as nn
 from torch.distributed.tensor import distribute_tensor, DTensor
 
@@ -83,6 +85,132 @@ def _reshard_like(state: Any, live: Any) -> Any:
             k: _reshard_like(v, live[k]) if k in live else v for k, v in state.items()
         }
     return state
+
+
+OUTER = "diloco"
+
+
+class DiLoCoOuterState:
+    """DiLoCo's outer state, kept in full checkpoints (PanocularAI fork, FORK-DELTA.md).
+
+    Per fragment: the outer optimizer's momentum (SGD keeps nothing else; its
+    hyperparameters come from the config) and ``original_parameters``, the global
+    weights the next pseudo-gradient is measured from. torchft sends both to a
+    healing replica but never writes them to disk, so a cold restart used to rebuild
+    them: fresh momentum, and the loaded weights as the reference. Both are keyed by
+    parameter name and saved sharded like the parameters, so a replica of another
+    layout loads them. (By name, not through ``get_optimizer_state_dict``: a fragment
+    built by ``module_split`` holds modules under dotted names like ``layers.0``,
+    which its FQN lookup can't walk.)
+    """
+
+    def __init__(self, diloco: Any) -> None:
+        self._fragments = diloco._fragments
+        # A fresh SGD has no momentum until its first step. A zero buffer steps exactly
+        # as a missing one does, and gives a save made before then the keys a load
+        # expects, and a load a tensor to fill.
+        for f in self._fragments:
+            for _, p in _trained(f):
+                state = f._outer_optimizer.state[p]
+                if state.get("momentum_buffer") is None:
+                    state["momentum_buffer"] = torch.zeros_like(p.detach())
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            f"fragment_{i}": {
+                "momentum": {
+                    name: f._outer_optimizer.state[p]["momentum_buffer"]
+                    for name, p in _trained(f)
+                },
+                "original_parameters": {
+                    name: _placed_like(f.original_parameters[name], p)
+                    for name, p in f._model_fragment.named_parameters()
+                },
+            }
+            for i, f in enumerate(self._fragments)
+        }
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        # DCP has loaded in place into the tensors ``state_dict`` handed it. Those are
+        # the momentum buffers themselves, but under FSDP a reference weight is a copy:
+        # torchft keeps it on the CPU, and ``DTensor.from_local`` moves it to the
+        # mesh's GPU. Copy the references back.
+        for i, f in enumerate(self._fragments):
+            for name, t in state_dict[f"fragment_{i}"]["original_parameters"].items():
+                local = t.to_local() if isinstance(t, DTensor) else t
+                f.original_parameters[name].copy_(local)
+        logger.info(
+            "restored DiLoCo's outer state: momentum norm %.6g on this rank",
+            self.momentum_norm(),
+        )
+
+    def momentum_norm(self) -> float:
+        """The norm of this rank's shards of the outer momentum (no collective)."""
+        total = 0.0
+        for f in self._fragments:
+            for st in f._outer_optimizer.state.values():
+                buf = st.get("momentum_buffer")
+                if buf is not None:
+                    local = buf.to_local() if isinstance(buf, DTensor) else buf
+                    total += float(local.float().pow(2).sum())
+        return total**0.5
+
+
+def _trained(fragment: Any) -> list[tuple[str, torch.Tensor]]:
+    """The fragment's parameters its outer optimizer steps, by name."""
+    stepped = {
+        id(p) for g in fragment._outer_optimizer.param_groups for p in g["params"]
+    }
+    return [
+        (name, p)
+        for name, p in fragment._model_fragment.named_parameters()
+        if id(p) in stepped
+    ]
+
+
+def _placed_like(local: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
+    """``local``, this rank's shard of ``param``, as a DTensor placed like ``param``:
+    plain tensors of one name on every rank would be saved once, as if replicated."""
+    if not isinstance(param, DTensor):
+        return local
+    return DTensor.from_local(
+        local,
+        param.device_mesh,
+        param.placements,
+        run_check=False,
+        shape=param.shape,
+        stride=param.stride(),
+    )
+
+
+def _outer_mismatch(checkpoint_id: str, state: DiLoCoOuterState) -> str | None:
+    """Why the checkpoint at ``checkpoint_id`` can't give ``state`` its outer state, or
+    None: it holds none, or one split into other fragments (another
+    ``num_fragments``, or a model split another way)."""
+    # The reader dcp.load picks for this folder: a URL's through fsspec.
+    reader = (
+        dcp.FsspecReader(checkpoint_id)
+        if "://" in checkpoint_id
+        else dcp.FileSystemReader(checkpoint_id)
+    )
+    fqns = reader.read_metadata().state_dict_metadata
+    saved: dict[str, set[str]] = {}
+    for fqn in fqns:
+        parts = fqn.split(".", 3)
+        if parts[0] == OUTER and len(parts) == 4 and parts[2] == "original_parameters":
+            saved.setdefault(parts[1], set()).add(parts[3])
+    if not saved:
+        return "it holds no DiLoCo outer state (saved before saves kept it)"
+    live = {
+        f"fragment_{i}": set(f.original_parameters)
+        for i, f in enumerate(state._fragments)
+    }
+    if saved != live:
+        return (
+            f"its DiLoCo outer state is split into {len(saved)} fragment(s) of other "
+            f"parameters than this run's {len(live)}"
+        )
+    return None
 
 
 class TorchFTCheckpointManager(CheckpointManager):
@@ -181,6 +309,10 @@ class TorchFTCheckpointManager(CheckpointManager):
             assert ft_manager is not None
             self.ft_replica_id = ft_manager.replica_id
 
+        # The full checkpoint this trainer resumed from: DiLoCo's outer state, which
+        # exists only once DiLoCo is built, is loaded from it then (track_outer_state).
+        self._resumed_from: str | None = None
+
         # FT may need staging even without async_with_pinned_mem
         if self.enable_ft_dataloader_checkpoints:
             if DATALOADER not in extra_states:
@@ -202,7 +334,21 @@ class TorchFTCheckpointManager(CheckpointManager):
             self._ft_save(curr_step)
 
         if self._is_checkpoint_owner():
-            return super()._save(curr_step, last_step)
+            optimizers = self.states[OPTIMIZER]
+            if isinstance(optimizers, TorchFTOptimizersContainer):
+                # PanocularAI fork (FORK-DELTA.md): the optimizer saves its cached state
+                # dict, whose scalars (each group's lr) are those of its last refresh,
+                # which only a heal triggered; a resume took its first step at that lr.
+                optimizers._refresh_cached_state_dict()
+            saved = super()._save(curr_step, last_step)
+            outer = self.states.get(OUTER)
+            if saved and isinstance(outer, DiLoCoOuterState):
+                logger.info(
+                    "step %d keeps DiLoCo's outer state: momentum norm %.6g on this rank",
+                    curr_step,
+                    outer.momentum_norm(),
+                )
+            return saved
         assert self.ft_manager is not None
         logger.info(
             "Replica %s doesn't save the full checkpoint.",
@@ -214,6 +360,31 @@ class TorchFTCheckpointManager(CheckpointManager):
         # full save reports False.
         return False
 
+    def _states_to_load(self, model_only: bool) -> dict[str, Any]:
+        """The base class's, except that an excluded DiLoCo outer state need not be
+        there yet: it joins the states after the load (``track_outer_state``, which
+        honours the exclusion itself)."""
+        if model_only or OUTER in self.states:
+            return super()._states_to_load(model_only)
+        excluded = [k for k in self.exclude_from_loading if k != OUTER]
+        for key in excluded:
+            if key not in self.states:
+                raise ValueError(f"{key} not found in state_dict.")
+        return {k: v for k, v in self.states.items() if k not in excluded}
+
+    def track_outer_state(self, diloco: Any) -> None:
+        """Keep ``diloco``'s outer state in saves from now on, and restore it from the
+        checkpoint this trainer resumed from. Called once DiLoCo is built, after the
+        load: ``DiLoCo.__init__`` takes the loaded weights as its reference, which the
+        restored ``original_parameters`` then replace."""
+        state = DiLoCoOuterState(diloco)
+        self.states[OUTER] = state
+        if self._resumed_from is None or OUTER in self.exclude_from_loading:
+            return
+        self._load_checkpoint(
+            {OUTER: state}, self._resumed_from, from_hf=False, from_quantized=False
+        )
+
     def _load_checkpoint(
         self,
         states: dict[str, Any],
@@ -222,6 +393,20 @@ class TorchFTCheckpointManager(CheckpointManager):
         from_hf: bool,
         from_quantized: bool,
     ) -> None:
+        if not from_hf and OPTIMIZER in states:
+            self._resumed_from = checkpoint_id
+        mismatch = (
+            _outer_mismatch(checkpoint_id, states[OUTER]) if OUTER in states else None
+        )
+        if mismatch is not None:
+            logger.warning(
+                "%s: %s, so DiLoCo's outer momentum starts over",
+                checkpoint_id,
+                mismatch,
+            )
+            states = {k: v for k, v in states.items() if k != OUTER}
+            if not states:
+                return
         # The dataloader comes from the per-replica checkpoint instead, and only
         # when this load includes it (not excluded, not a model-only load).
         load_ft_dataloader = bool(self.enable_ft_dataloader_checkpoints) and (
