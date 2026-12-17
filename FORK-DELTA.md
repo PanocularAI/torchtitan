@@ -3,8 +3,8 @@
 What this fork adds on top of upstream `pytorch/torchtitan`, why, and what an upstream sync
 has to watch.
 
-Measured against upstream `32010338b` (2026-12-07): **8 modified upstream files, +474 / −36**,
-plus one new module, 5 new test files and this one. On the previous base `a182e530` the delta was 13 modified
+Measured against upstream `32010338b` (2026-12-07): **9 modified upstream files, +478 / −37**,
+plus one new module, 7 new test files and this one. On the previous base `a182e530` the delta was 13 modified
 files.
 
 ## The cost model
@@ -19,6 +19,7 @@ is what keeps upstream syncs cheap.
 |---|---|---|
 | `torchtitan/experiments/torchft/manager.py` | +135 / −1 | FT manager wiring for the decentralized strategies: the `heloco` parameter-server strategy (imports `panoengine.decentralized` lazily), `rank0_synchronization_only`, PG checkpoint transport, lighthouse hostname, `copy_pseudogradients_to_cpu`. These fields are passed to the PanocularAI/torchft `Manager`. |
 | `torchtitan/experiments/torchft/checkpoint.py` | +212 / −2 | With `rank0_synchronization_only`, the in-memory state TorchFT moves between replicas is unsharded: export gathers each DTensor, and load slices each rank's shard from its live layout. Replicas of different sharding degrees (heterogeneous islands) can then heal each other. **DiLoCo's outer state in full checkpoints** (`DiLoCoOuterState`, key `diloco`): per fragment, the outer momentum and `original_parameters`, keyed by parameter name and sharded like the parameters; `track_outer_state` adds it once DiLoCo is built and loads it from the checkpoint the trainer resumed from; a checkpoint without it, or with one split into other fragments, loads with a warning and the momentum starts over. **A full save refreshes the FT optimizer's cached state dict** first: its scalars (each group's lr) were those of the last heal, so a resume took its first step at a stale lr. |
+| `torchtitan/training_engine.py` | +4 / −1 | `optim_step` counts on from the step `optim.step` leaves instead of writing back the one it started with. A TorchFT replica that heals from a peer loads the peer's train state inside `optim.step`; before, a replaced island healed the weights but restarted its count at 1, so it re-read data, re-warmed the lr, and outlived its peers (or hung on quorum). |
 | `torchtitan/experiments/torchft/trainer.py` | +19 / −1 | Passes `pp_enabled` so `heloco` can refuse pipeline parallelism. Hands the DiLoCo object to the checkpointer (`track_outer_state`). |
 | `torchtitan/experiments/torchft/tests/test_torchft_checkpoint.py` | +15 / −0 | A full save writes the lr in effect. |
 | `torchtitan/rl/controller/controller.py` | +44 / −33 | `_start_rollout_producers` / `_stop_rollout_producers`, factored out of `run()`, so the engine's windowed decentralized RL loop can drive the consume side. `run()` calls the same helper. |
@@ -31,6 +32,7 @@ is what keeps upstream syncs cheap.
 | File | Covers |
 |---|---|
 | `torchtitan/experiments/torchft/tests/test_diloco_outer_state.py` | DiLoCo's outer momentum and `original_parameters` survive a save and a cold restart, with one fragment and with two built by `module_split`; a reference loaded into a copy (FSDP's GPU placement of the CPU backup) still reaches the fragment; a save before the first outer step loads; a resumed trainer restores them, and a checkpoint without them, or split into other fragments, warns and starts the momentum over. |
+| `torchtitan/experiments/torchft/tests/test_healed_step.py` | A replica that heals inside the optimizer step counts on from the peer's step. |
 | `torchtitan/experiments/torchft/tests/test_torchft_rank0_sync.py` | Healing between a 2-way-sharded and an unsharded replica, both directions, on a 2-rank gloo mesh with uneven shards. |
 | `tests/rl/unit_tests/cpu/test_work_buffer_pause.py` | `pause()` blocks admission, `resume()` and `close()` wake it. |
 | `torchtitan/experiments/transformers_modeling_backend/tests/test_tied_checkpoint.py` | The checkpoint's tie flag wins over the model config's. |
