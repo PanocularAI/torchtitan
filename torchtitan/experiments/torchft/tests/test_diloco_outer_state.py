@@ -193,3 +193,22 @@ def test_a_save_split_into_other_fragments_starts_the_momentum_over(tmp_path, ca
         _checkpointer(str(tmp_path)).track_outer_state(one)
     assert "split into 2 fragment(s)" in caplog.text
     torch.testing.assert_close(_reference(one), before)
+
+
+def test_an_outer_state_in_a_remote_folder_is_read():
+    """A ``://`` folder is read through fsspec, as dcp.load reads it."""
+    _, _, diloco = _diloco(0)
+    url = "memory://outer-state/step-1"
+    dcp.save({OUTER: DiLoCoOuterState(diloco)}, storage_writer=dcp.FsspecWriter(url))
+    _, _, fresh = _diloco(1)
+    assert checkpoint._outer_mismatch(url, DiLoCoOuterState(fresh)) is None
+
+
+def test_excluding_the_outer_state_is_allowed_before_it_is_tracked():
+    manager = _checkpointer("step-1")
+    manager.states = {"model": object(), "lr_scheduler": object()}
+    manager.exclude_from_loading = [OUTER, "lr_scheduler"]
+    assert list(manager._states_to_load(model_only=False)) == ["model"]
+    manager.exclude_from_loading = [OUTER, "optimizer"]  # still refused: no such state
+    with pytest.raises(ValueError, match="optimizer not found"):
+        manager._states_to_load(model_only=False)
