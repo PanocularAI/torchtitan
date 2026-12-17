@@ -202,7 +202,13 @@ def _outer_mismatch(checkpoint_id: str, state: DiLoCoOuterState) -> str | None:
     """Why the checkpoint at ``checkpoint_id`` can't give ``state`` its outer state, or
     None: it holds none, or one split into other fragments (another
     ``num_fragments``, or a model split another way)."""
-    fqns = dcp.FileSystemReader(checkpoint_id).read_metadata().state_dict_metadata
+    # The reader dcp.load picks for this folder: a URL's through fsspec.
+    reader = (
+        dcp.FsspecReader(checkpoint_id)
+        if "://" in checkpoint_id
+        else dcp.FileSystemReader(checkpoint_id)
+    )
+    fqns = reader.read_metadata().state_dict_metadata
     saved: dict[str, set[str]] = {}
     for fqn in fqns:
         parts = fqn.split(".", 3)
@@ -368,6 +374,18 @@ class TorchFTCheckpointManager(CheckpointManager):
         # checkpoint this return value describes, so a replica that skipped the
         # full save reports False.
         return False
+
+    def _states_to_load(self, model_only: bool) -> dict[str, Any]:
+        """The base class's, except that an excluded DiLoCo outer state need not be
+        there yet: it joins the states after the load (``track_outer_state``, which
+        honours the exclusion itself)."""
+        if model_only or OUTER in self.states:
+            return super()._states_to_load(model_only)
+        excluded = [k for k in self.exclude_from_loading if k != OUTER]
+        for key in excluded:
+            if key not in self.states:
+                raise ValueError(f"{key} not found in state_dict.")
+        return {k: v for k, v in self.states.items() if k not in excluded}
 
     def track_outer_state(self, diloco: Any) -> None:
         """Keep ``diloco``'s outer state in saves from now on, and restore it from the
