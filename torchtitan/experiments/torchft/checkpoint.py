@@ -198,6 +198,24 @@ def _placed_like(local: torch.Tensor, param: torch.Tensor) -> torch.Tensor:
     )
 
 
+_NONE_KEPT = "it holds no DiLoCo outer state (saved before saves kept it)"
+
+
+def _load_step(checkpoint_id: str, state: DiLoCoOuterState) -> None:
+    """torchft's step alone, from the outer state at ``checkpoint_id``: when its
+    momentum and reference are split into other fragments they start over, but the
+    replica must still outrank a fresh one at its first quorum (``DiLoCoOuterState``)."""
+    manager = state._manager
+    saved = {
+        OUTER: {
+            "manager": {k: torch.tensor(v) for k, v in manager.state_dict().items()}
+        }
+    }
+    dcp.load(saved, checkpoint_id=checkpoint_id)
+    manager.load_state_dict({k: int(v) for k, v in saved[OUTER]["manager"].items()})
+    logger.info("restored torchft step %d", manager.current_step())
+
+
 def _outer_mismatch(checkpoint_id: str, state: DiLoCoOuterState) -> str | None:
     """Why the checkpoint at ``checkpoint_id`` can't give ``state`` its outer state, or
     None: it holds none, or one split into other fragments (another
@@ -215,7 +233,7 @@ def _outer_mismatch(checkpoint_id: str, state: DiLoCoOuterState) -> str | None:
         if parts[0] == OUTER and len(parts) == 4 and parts[2] == "original_parameters":
             saved.setdefault(parts[1], set()).add(parts[3])
     if not saved or f"{OUTER}.manager.step" not in fqns:
-        return "it holds no DiLoCo outer state (saved before saves kept it)"
+        return _NONE_KEPT
     live = {
         f"fragment_{i}": set(f.original_parameters)
         for i, f in enumerate(state._fragments)
@@ -419,6 +437,8 @@ class TorchFTCheckpointManager(CheckpointManager):
                 checkpoint_id,
                 mismatch,
             )
+            if mismatch != _NONE_KEPT:  # split otherwise, with the step kept
+                _load_step(checkpoint_id, states[OUTER])
             states = {k: v for k, v in states.items() if k != OUTER}
             if not states:
                 return

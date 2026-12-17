@@ -227,8 +227,12 @@ def test_a_resumed_trainer_gets_the_outer_state_and_an_older_save_starts_it_over
 
 
 def test_a_save_split_into_other_fragments_starts_the_momentum_over(tmp_path, caplog):
-    """A two-fragment run resumed as a one-fragment run (heterogeneous islands)."""
-    _, _, two = _diloco(0, fragments=2)
+    """A two-fragment run resumed as a one-fragment run (heterogeneous islands). It
+    keeps torchft's step, so it still outranks a fresh replica at its first quorum."""
+    model, inner, two = _diloco(0, fragments=2)
+    with two:
+        for _ in range(4):
+            _step(model, inner)
     dcp.save({OUTER: DiLoCoOuterState(two)}, checkpoint_id=str(tmp_path))
 
     _, _, one = _diloco(1)
@@ -237,6 +241,8 @@ def test_a_save_split_into_other_fragments_starts_the_momentum_over(tmp_path, ca
         _checkpointer(str(tmp_path)).track_outer_state(one)
     assert "split into 2 fragment(s)" in caplog.text
     torch.testing.assert_close(_reference(one), before)
+    assert DiLoCoOuterState(one).momentum_norm() == 0
+    assert one._manager.current_step() == 2
 
 
 def test_an_outer_state_in_a_remote_folder_is_read():
