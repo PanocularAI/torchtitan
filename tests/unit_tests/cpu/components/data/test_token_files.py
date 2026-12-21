@@ -240,6 +240,18 @@ def test_a_row_never_predicts_across_documents(tmp_path):
     assert row.positions.tolist() == [0, 1, 2, 3, 0, 1, 2, 0, 0, 1, 2, 3]
 
 
+def test_one_token_for_bos_and_eos_trains_what_raw_text_does(tmp_path):
+    # GPT-2 style: <|endoftext|> (2) both ends and starts. Documents [2 5 6 2] [2 7 2].
+    E = 2
+    files = TokenFiles(_write(tmp_path, [E, 5, 6, E, E, 7, E, E, 8], bos=E, eos=E))
+    row = token_row(files, [0, 1], max_context_length=4, max_num_documents=None)
+    assert row.input_ids.tolist() == [E, 5, 6, E, E, 7, E, E]
+    i = IGNORE_INDEX
+    # raw text trains E->5 (the first token) and 6->E (the EOS); only E->E crosses
+    assert row.labels.tolist() == [5, 6, E, i, 7, E, i, 8]
+    assert row.positions.tolist() == [0, 1, 2, 3, 0, 1, 2, 0]
+
+
 def test_without_eos_a_bos_starts_each_document(tmp_path):
     files = TokenFiles(_write(tmp_path, [1, 5, 6, 1, 7], bos=BOS))
     row = token_row(files, [0], max_context_length=4, max_num_documents=None)

@@ -140,8 +140,9 @@ def token_row(
 ) -> TextSequence:
     """The samples ``samples``, one after another, as one row.
 
-    Labels are the next token, ignored where the input is EOS or the label is BOS:
-    training on raw text never predicts across documents. Positions restart at
+    Labels are the next token, ignored where the input is EOS or the label is BOS
+    (with one token for both, only where it is followed by itself): training on raw
+    text never predicts across documents. Positions restart at
     each sample and each document, as packed raw text's do; with a cap on
     documents per row, the documents past it join the one before.
     """
@@ -154,13 +155,21 @@ def token_row(
     sample_starts = np.zeros(len(input_ids), dtype=np.bool_)
     sample_starts[::max_context_length] = True
     doc_starts = np.zeros(len(input_ids), dtype=np.bool_)
-    if files.eos_id is not None:
-        ends = input_ids == files.eos_id
-        labels[ends] = IGNORE_INDEX
-        doc_starts[1:] |= ends[:-1]
-    if files.bos_id is not None:
-        labels[labels == files.bos_id] = IGNORE_INDEX
-        doc_starts |= input_ids == files.bos_id
+    if files.eos_id is not None and files.eos_id == files.bos_id:
+        # One token both ends a document and starts one (GPT-2's <|endoftext|>): only
+        # the pair, EOS then BOS, is a boundary. Masking every EOS input or BOS label
+        # would never train a document's first token or its EOS.
+        cross = (input_ids == files.eos_id) & (labels == files.eos_id)
+        labels[cross] = IGNORE_INDEX
+        doc_starts[1:] |= cross[:-1]
+    else:
+        if files.eos_id is not None:
+            ends = input_ids == files.eos_id
+            labels[ends] = IGNORE_INDEX
+            doc_starts[1:] |= ends[:-1]
+        if files.bos_id is not None:
+            labels[labels == files.bos_id] = IGNORE_INDEX
+            doc_starts |= input_ids == files.bos_id
     doc_starts &= ~sample_starts
     if max_num_documents is not None:
         room = max_num_documents - len(samples)
