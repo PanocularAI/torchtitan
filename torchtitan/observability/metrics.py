@@ -357,7 +357,11 @@ class MLFlowLogger(BaseLogger):
         run = mlflow.active_run()
         self.owns_run = run is None
         if run is None:
-            run = mlflow.start_run()
+            # Named and tagged from the env, as WandBLogger is: MLflow reads neither.
+            run = mlflow.start_run(
+                run_name=os.getenv("MLFLOW_RUN_NAME") or None,
+                tags=_mlflow_tags(os.getenv("MLFLOW_RUN_TAGS", "")),
+            )
         if config_dict is not None:
             mlflow.log_dict(config_dict, "torchtitan_config.json")
         logger.info("MLflow logging enabled for run %s", run.info.run_id)
@@ -380,6 +384,22 @@ class MLFlowLogger(BaseLogger):
             status = "FAILED" if sys.exc_info()[0] is not None else "FINISHED"
             self.mlflow.end_run(status=status)
             self.owns_run = False
+
+
+def _mlflow_tags(spec: str) -> dict[str, str] | None:
+    """Tags from MLFLOW_RUN_TAGS, comma-separated ``key=value`` pairs.
+
+    Example:
+        _mlflow_tags("team=nlp,sweep=lr")  -> {"team": "nlp", "sweep": "lr"}
+    """
+    pairs = [pair.strip() for pair in spec.split(",") if pair.strip()]
+    tags = {}
+    for pair in pairs:
+        key, eq, value = pair.partition("=")
+        if not eq or not key.strip():
+            raise ValueError(f"MLFLOW_RUN_TAGS entry {pair!r} is not key=value")
+        tags[key.strip()] = value.strip()
+    return tags or None
 
 
 def _is_v_schedule(pp_schedule: str) -> bool:

@@ -23,6 +23,8 @@ def fake_mlflow(monkeypatch):
     client.active_run.return_value = None
     client.start_run.return_value.info.run_id = "run-123"
     monkeypatch.setitem(sys.modules, "mlflow", client)
+    monkeypatch.delenv("MLFLOW_RUN_NAME", raising=False)
+    monkeypatch.delenv("MLFLOW_RUN_TAGS", raising=False)
     return client
 
 
@@ -30,12 +32,12 @@ def test_metrics_run_and_status(fake_mlflow):
     metric_logger = MLFlowLogger.Config().build(
         log_dir="unused", config_dict={"steps": 10}, tag="train"
     )
-    fake_mlflow.start_run.assert_called_once_with()
+    fake_mlflow.start_run.assert_called_once_with(run_name=None, tags=None)
 
     metric_logger.log({"throughput(tps)": 42, "mfu(%)": 35}, step=2)
     metric_logger.log({"validation/loss": 0.5}, step=3)
 
-    fake_mlflow.start_run.assert_called_once_with()
+    fake_mlflow.start_run.assert_called_once_with(run_name=None, tags=None)
     fake_mlflow.log_dict.assert_called_once_with(
         {"steps": 10}, "torchtitan_config.json"
     )
@@ -48,6 +50,21 @@ def test_metrics_run_and_status(fake_mlflow):
     metric_logger.close()
     metric_logger.close()
     fake_mlflow.end_run.assert_called_once_with(status="FINISHED")
+
+
+def test_run_named_and_tagged_from_env(fake_mlflow, monkeypatch):
+    monkeypatch.setenv("MLFLOW_RUN_NAME", "llama-a1b2")
+    monkeypatch.setenv("MLFLOW_RUN_TAGS", "run_id=a1b2, island=0")
+    MLFlowLogger.Config().build(log_dir="unused").close()
+    fake_mlflow.start_run.assert_called_once_with(
+        run_name="llama-a1b2", tags={"run_id": "a1b2", "island": "0"}
+    )
+
+
+def test_malformed_run_tags(fake_mlflow, monkeypatch):
+    monkeypatch.setenv("MLFLOW_RUN_TAGS", "run_id")
+    with pytest.raises(ValueError, match="not key=value"):
+        MLFlowLogger.Config().build(log_dir="unused")
 
 
 def test_metric_name_collision(fake_mlflow):
