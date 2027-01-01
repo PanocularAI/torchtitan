@@ -3,7 +3,7 @@
 What this fork adds on top of upstream `pytorch/torchtitan`, why, and what an upstream sync
 has to watch.
 
-Measured against upstream `32010338b` (2026-12-07): **9 modified upstream files, +493 / −37**,
+Measured against upstream `32010338b` (2026-12-07): **11 modified upstream files, +533 / −40**,
 plus one new module, 7 new test files and this one. On the previous base `a182e530` the delta was 13 modified
 files.
 
@@ -26,6 +26,7 @@ is what keeps upstream syncs cheap.
 | `torchtitan/rl/controller/work_buffer.py` | +19 / −1 | `pause()` / `resume()`, so rollouts never straddle an outer weight merge. |
 | `torchtitan/experiments/transformers_modeling_backend/state_dict_adapter.py` | +19 / −0 | Takes the tie flag from the checkpoint's `config.json`, so a tied checkpoint loads into the untied model the engine builds for every HF-backend preset. Upstream's `init_states()` re-ties after `parallelize`, and FSDP can't shard one weight into two groups. |
 | `torchtitan/models/common/attn_gym.py` | +9 / −0 | `require_attn_gym` skips meta-device builds, so a CPU-only process with no triton can describe Qwen3.5 and other linear-attention models. A build on a real device still fails at build. A trainer builds on meta and then materializes, so a training run without the backend now fails at the first forward instead, with the same error. |
+| `torchtitan/observability/metrics.py` (+ `tests/unit_tests/cpu/observability/test_mlflow_logger.py`) | +21 / −1 (+19 / −2) | `MLFlowLogger` names the run it starts from `MLFLOW_RUN_NAME` and tags it from `MLFLOW_RUN_TAGS` (`key=value,...`), as `WandBLogger` does with `WANDB_RUN_NAME` and `WANDB_RUN_TAGS`. MLflow itself reads neither, so a launcher that starts many runs could not tell them apart. |
 
 ## Added — never conflicts
 
@@ -98,6 +99,7 @@ and `torchmonarch>=0.8.0`.
 | HF backend: tie flag from the checkpoint's `config.json` | Small, self-contained, with a test. Fixes loading a tied checkpoint into an untied model. |
 | `require_attn_gym` skips meta builds | Lets CPU-only tooling (cost models, config validation) build linear-attention models on meta. |
 | RL `pause()`/`resume()` and the producer helpers | Useful to anyone driving the consume side themselves; small. |
+| MLflow run name and tags from the env | Mirrors the W&B logger's env; small, with tests. |
 
 ## Consumers
 
