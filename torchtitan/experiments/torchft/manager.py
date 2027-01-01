@@ -70,6 +70,14 @@ class TorchFTManager(Configurable):
         TORCHFT_TIMEOUT_SEC overrides it.
         """
 
+        max_retries: int | None = None
+        """
+        How many commits in a row may fail before the manager raises. Each
+        semi-sync fragment sync is one commit. None retries forever, so replicas
+        that can never synchronize (for example, ones that cannot reach each
+        other) keep training without ever syncing.
+        """
+
         replica_id: int = 0
         """The TorchFT replica ID of this run."""
 
@@ -184,6 +192,7 @@ class TorchFTManager(Configurable):
             use_async_quorum=config.use_async_quorum and self.use_async_quorum,
             replica_id=f"torchtitan_ft_{config.replica_id}",
             timeout=timedelta(milliseconds=config.timeout_ms),
+            max_retries=config.max_retries,
             hostname=config.manager_hostname,
             init_sync=not config.rank0_synchronization_only,
             checkpoint_transport=checkpoint_transport,
